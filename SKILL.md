@@ -78,6 +78,13 @@ python3 "$HOME/.gemini/config/skills/office-com-realtime/scripts/com_rot.py" lis
   * macOS: `-1743` means Automation permission needs to be granted in *System Settings -> Privacy & Security -> Automation*.
 * **Never quit the user's Office application** or hide a window they are actively viewing.
 
+## Default Formatting Preferences
+
+* **Font**: Default to **`Arial`** across Excel, Word, and PowerPoint (`11pt` bold for table headers, `10pt` for data rows) unless the user specifies another font or an existing document template requires preserving its font.
+* **Clean tables**: Use a bold high-contrast header (e.g. `#1F4E79` navy fill with `#FFFFFF` text), subtle alternating zebra rows (`#F4F7FB` / `#FFFFFF`), thin borders (`#D0D7DE`), `AutoFit` with extra padding (`+4`), `AutoFilter`, and `FreezePanes` on row 2 (`A2`) for data tables.
+* **Import templates**: Keep row-1 column headers intact (do not insert a title banner row above row 1) when editing structured import templates such as Odoo `.xlsx` files.
+* **Protected View tip (Windows)**: If a file opened from `Downloads` is locked on disk yet invisible to `office_list()`, check if Excel opened it in **Protected View** — ask the user to click *Enable Editing*.
+
 ## Reference Guides
 
 * [Excel COM Reference (Windows)](./references/excel-com.md) — 2D writes, formulas/`Formula2`, formatting, borders, Charts, PivotTables, FreezePanes.
