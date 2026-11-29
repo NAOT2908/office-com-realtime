@@ -311,6 +311,24 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     configure_utf8_stdio()
     args = build_parser().parse_args()
+    if sys.platform == "darwin":
+        import mac_osa
+
+        mac_handlers = {
+            "inspect": mac_osa.excel_inspect,
+            "read": mac_osa.excel_read,
+            "write": mac_osa.excel_write,
+            "formula": mac_osa.excel_formula,
+            "format": mac_osa.excel_format,
+            "add-sheet": mac_osa.excel_add_sheet,
+            "save": mac_osa.excel_save,
+        }
+        print_json(mac_handlers[args.command](args))
+        return 0
+    if sys.platform != "win32":
+        print(f"Unsupported platform {sys.platform!r}. Supports Windows (win32) and macOS (darwin).", file=sys.stderr)
+        return 1
+
     handlers = {
         "inspect": cmd_inspect,
         "read": cmd_read,

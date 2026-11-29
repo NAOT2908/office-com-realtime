@@ -11,9 +11,17 @@ import sys
 import time
 from typing import Any, Callable, Iterable, TypeVar
 
-import pythoncom
-import pywintypes
-import win32com.client
+IS_WINDOWS = sys.platform == "win32"
+IS_MACOS = sys.platform == "darwin"
+
+if IS_WINDOWS:
+    import pythoncom
+    import pywintypes
+    import win32com.client
+else:
+    pythoncom = None  # type: ignore[assignment]
+    pywintypes = None  # type: ignore[assignment]
+    win32com = None  # type: ignore[assignment]
 
 T = TypeVar("T")
 
@@ -56,7 +64,10 @@ def json_default(obj: Any) -> Any:
 
 @contextmanager
 def com_context():
-    """Initialize and uninitialize the COM apartment cleanly for the current thread."""
+    """Initialize and uninitialize the COM apartment cleanly on Windows."""
+    if not IS_WINDOWS:
+        yield
+        return
     pythoncom.CoInitialize()
     try:
         yield
@@ -66,6 +77,8 @@ def com_context():
 
 def com_retry(fn: Callable[[], T], retries: int = 8, delay: float = 0.4) -> T:
     """Retry transient COM busy errors (e.g., Excel cell edit mode)."""
+    if not IS_WINDOWS:
+        return fn()
     last_exc: Exception | None = None
     for attempt in range(retries):
         try:
@@ -201,7 +214,13 @@ def _doc_key(name: str, full_name: str) -> str:
 
 
 def list_rot_office_objects() -> dict[str, list[dict[str, Any]]]:
-    """List open Excel, Word, and PowerPoint files via ROT and active Office apps."""
+    """List open Excel, Word, and PowerPoint files via ROT/COM (Windows) or AppleScript (macOS)."""
+    if IS_MACOS:
+        import mac_osa
+        return mac_osa.list_office_objects()
+    if not IS_WINDOWS:
+        raise RuntimeError(f"Unsupported platform {sys.platform!r}. Supports Windows (win32) and macOS (darwin).")
+
     results: dict[str, list[dict[str, Any]]] = {
         "excel": [],
         "word": [],
@@ -460,12 +479,19 @@ def excel_batch_mode(app: Any, realtime: bool = True):
 
 def main() -> int:
     configure_utf8_stdio()
-    parser = argparse.ArgumentParser(description="Inspect open Microsoft Office COM/ROT objects.")
+    parser = argparse.ArgumentParser(description="Inspect open Microsoft Office objects (Windows COM/ROT or macOS AppleScript).")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("list", help="List open Excel, Word, and PowerPoint files via ROT and active apps.")
+    sub.add_parser("list", help="List open Excel, Word, and PowerPoint files.")
     args = parser.parse_args()
 
     if args.command == "list":
+        if IS_MACOS:
+            import mac_osa
+            print_json(mac_osa.list_office_objects())
+            return 0
+        if not IS_WINDOWS:
+            print(f"Unsupported platform {sys.platform!r}. Supports Windows (win32) and macOS (darwin).", file=sys.stderr)
+            return 1
         with com_context():
             print_json(list_rot_office_objects())
         return 0

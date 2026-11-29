@@ -184,6 +184,22 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     configure_utf8_stdio()
     args = build_parser().parse_args()
+    if sys.platform == "darwin":
+        import mac_osa
+
+        mac_handlers = {
+            "inspect": mac_osa.ppt_inspect,
+            "read": mac_osa.ppt_read,
+            "add-slide": mac_osa.ppt_add_slide,
+            "set-text": mac_osa.ppt_set_text,
+            "save": mac_osa.ppt_save,
+        }
+        print_json(mac_handlers[args.command](args))
+        return 0
+    if sys.platform != "win32":
+        print(f"Unsupported platform {sys.platform!r}. Supports Windows (win32) and macOS (darwin).", file=sys.stderr)
+        return 1
+
     handlers = {
         "inspect": cmd_inspect,
         "read": cmd_read,
