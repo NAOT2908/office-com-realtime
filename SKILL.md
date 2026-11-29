@@ -15,13 +15,21 @@ windows so every edit appears live on the user's screen without file-locking
 errors:
 
 * **Windows (`win32`)**: COM + Running Object Table (ROT) via `pywin32`.
-* **macOS (`darwin`)**: Apple Events via `/usr/bin/osascript` (Python stdlib only — no extra packages required).
+* **macOS (`darwin`)**: Apple Events via `/usr/bin/osascript` (Python stdlib for CLI; `mcp` only if running the MCP server).
 
-## Python Interpreter
+## Transport Priority: Prefer MCP Tools First
+
+If the `office-com-realtime` **MCP server tools** (`office_list`, `excel_inspect`, `excel_read`, `excel_write`, `excel_formula`, `excel_format`, `excel_add_sheet`, `excel_add_chart`, `excel_save`, `word_*`, `ppt_*`) are available in your toolset, **always use them first** instead of shelling out via `run_command`.
+
+Why: On Windows, `run_command` may execute inside an isolated Windows Desktop (`WinSta0\exebox-*`) where ROT/COM cannot see the user's interactive Office windows on `WinSta0\Default`. The MCP server is spawned directly by the Antigravity Language Server on the user's desktop, giving true live realtime access.
+
+Fall back to the CLI scripts below only if the MCP server is not connected or when writing custom Windows COM scripts (e.g., PivotTables or VBA).
+
+## Python Interpreter (CLI Fallback)
 
 ### Windows
 
-Always run scripts with the skill's isolated `pywin32` `.venv`:
+Always run CLI scripts with the skill's isolated `.venv`:
 
 ```powershell
 $skillDir = "$env:USERPROFILE\.gemini\config\skills\office-com-realtime"
@@ -41,7 +49,7 @@ uv pip install --python .\.venv\Scripts\python.exe -r requirements.txt
 
 ### macOS
 
-Run directly with `python3` (no `.venv` or `pip install` needed; uses `scripts/mac_osa.py` automatically):
+Run CLI scripts directly with `python3` (no `.venv` required for CLI; create `.venv` with `mcp>=1.2.0` if enabling the MCP server):
 
 ```bash
 python3 "$HOME/.gemini/config/skills/office-com-realtime/scripts/com_rot.py" list
@@ -50,23 +58,21 @@ python3 "$HOME/.gemini/config/skills/office-com-realtime/scripts/com_rot.py" lis
 ## Standard Workflow
 
 1. **Discover open Office files** before touching anything:
-   - Windows: `& "$skillDir\.venv\Scripts\python.exe" "$skillDir\scripts\com_rot.py" list`
-   - macOS: `python3 "$HOME/.gemini/config/skills/office-com-realtime/scripts/com_rot.py" list`
+   - MCP: call `office_list()`
+   - CLI fallback: `scripts/com_rot.py list`
 2. **Inspect the target file** to see exact sheets, used ranges, paragraph counts, or slide shapes:
-   - Excel: `scripts/excel_tool.py --workbook "<name>" inspect`
-   - Word: `scripts/word_tool.py --doc "<name>" inspect`
-   - PowerPoint: `scripts/ppt_tool.py --pres "<name>" inspect`
+   - MCP: `excel_inspect`, `word_inspect`, `ppt_inspect`
+   - CLI fallback: `excel_tool.py inspect`, `word_tool.py inspect`, `ppt_tool.py inspect`
 3. **Edit realtime**:
-   - Use `excel_tool.py`, `word_tool.py`, or `ppt_tool.py` for reading, writing 2D data blocks, formulas, formatting, tables, find/replace, and adding slides (same CLI flags on both Windows and macOS).
-   - For advanced tasks on Windows (Charts, PivotTables, Conditional Formatting, VBA), write a short script importing `com_rot` (`sys.path.insert(0, os.path.expandvars(r"%USERPROFILE%\.gemini\config\skills\office-com-realtime\scripts"))`).
-   - For custom AppleScript on macOS, import `run_applescript` / `as_str` from `mac_osa`.
+   - Use MCP tools (`excel_write`, `excel_formula`, `excel_format`, `excel_add_chart`, `word_append`, `word_add_table`, `ppt_add_slide`, etc.) or the matching CLI subcommands.
+   - For advanced Windows-only features (PivotTables, Conditional Formatting, VBA), import `com_rot` (`sys.path.insert(0, os.path.expandvars(r"%USERPROFILE%\.gemini\config\skills\office-com-realtime\scripts"))`).
 4. **Verify**: Read back calculated Excel values, Word text, or PowerPoint slide shapes after editing to confirm formulas and layout succeeded.
 
 ## Core Rules
 
 * **Never silently fall back to `openpyxl`, `python-docx`, or `python-pptx`** when the user asks for realtime editing or has the file open on screen.
-* **Write Excel ranges in 2D batches** rather than cell-by-cell loops. For large tables (>500 rows), pass `--fast` so `ScreenUpdating` and `Calculation` are temporarily suspended and safely restored afterward.
-* **Color formats differ by OS**: `excel_tool.py` / `word_tool.py` accept `#RRGGBB` everywhere; in custom scripts, use `com_rot.rgb_to_ole()` on Windows (BGR integer) and `mac_osa.hex_to_rgb()` on macOS (`{R, G, B}`).
+* **Write Excel ranges in 2D batches** rather than cell-by-cell loops. For large tables (>500 rows), pass `fast=True` / `--fast` so `ScreenUpdating` and `Calculation` are temporarily suspended and safely restored afterward.
+* **Color formats differ by OS**: MCP tools and `excel_tool.py` / `word_tool.py` accept `#RRGGBB` everywhere; in custom scripts, use `com_rot.rgb_to_ole()` on Windows (BGR integer) and `mac_osa.hex_to_rgb()` on macOS (`{R, G, B}`).
 * **Handle transient busy/permission errors cleanly**:
   * Windows: `com_retry` handles `RPC_E_CALL_REJECTED` (`-2147418111`) if Excel is in cell Edit Mode.
   * macOS: `-1743` means Automation permission needs to be granted in *System Settings -> Privacy & Security -> Automation*.
@@ -77,5 +83,5 @@ python3 "$HOME/.gemini/config/skills/office-com-realtime/scripts/com_rot.py" lis
 * [Excel COM Reference (Windows)](./references/excel-com.md) — 2D writes, formulas/`Formula2`, formatting, borders, Charts, PivotTables, FreezePanes.
 * [Word COM Reference (Windows)](./references/word-com.md) — paragraphs, styles, tables, `\r\x07` cleanup, `Find.Execute`, images, headers/footers.
 * [PowerPoint COM Reference (Windows)](./references/powerpoint-com.md) — slide layouts, `Shapes`, navigating `ActiveWindow.View.GotoSlide`, tables, pictures.
-* [ROT & COM Troubleshooting (Windows)](./references/rot-troubleshooting.md) — `RPC_E_CALL_REJECTED`, multi-instance Excel, UAC elevation mismatch, orphan process prevention.
+* [ROT & COM Troubleshooting (Windows)](./references/rot-troubleshooting.md) — `RPC_E_CALL_REJECTED`, multi-instance Excel, UAC elevation mismatch, isolated desktop, orphan process prevention.
 * [macOS AppleScript Reference](./references/macos-applescript.md) — Automation permissions (`-1743`), custom `osascript` snippets, Windows vs macOS differences.

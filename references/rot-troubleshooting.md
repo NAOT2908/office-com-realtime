@@ -27,3 +27,9 @@
 * Only attach to existing visible windows (`com_rot.get_excel_workbook`).
 * Never keep lingering COM references across long-running daemons; exit the short Python CLI process after each operation.
 * Never call `app.Visible = False` or `app.Quit()` on a user's active Office window.
+
+## 6. Isolated Windows Desktop (`WinSta0\exebox-*` vs `WinSta0\Default`)
+
+* **Symptom**: `EXCEL.EXE` is running with your file open on screen, yet `com_rot.py list` returns empty `{"excel": [], "word": [], "powerpoint": []}` and `GetActiveObject` fails with `Operation unavailable` (`-2147221021`).
+* **Cause**: If the agent's terminal runner executes inside an isolated Windows Desktop (for example `WinSta0\exebox-...`), Windows isolates the ROT and GUI windows from the user's interactive `WinSta0\Default` desktop.
+* **Fix**: Run the same `com_rot.py` / `excel_tool.py` commands from a normal Windows PowerShell terminal on `WinSta0\Default`, where it shares the desktop and ROT with your open Office window.

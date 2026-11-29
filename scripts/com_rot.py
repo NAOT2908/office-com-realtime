@@ -201,6 +201,10 @@ def _get_or_launch_app(app_key: str) -> tuple[Any, bool]:
     app = win32com.client.Dispatch(prog_id)
     if app_key in ("excel", "word"):
         com_retry(lambda: setattr(app, "Visible", True))
+        try:
+            com_retry(lambda: setattr(app, "UserControl", True))
+        except Exception:
+            pass
     elif app_key == "powerpoint":
         try:
             com_retry(lambda: setattr(app, "Visible", True))

@@ -1,13 +1,13 @@
 # office-com-realtime
 
-An Antigravity global skill for **live, realtime automation of Microsoft Excel, Word, and PowerPoint** on both **Windows** (COM / ROT via `pywin32`) and **macOS** (Apple Events via `osascript`).
+An Antigravity skill + **Stdio MCP Server** for **live, realtime automation of Microsoft Excel, Word, and PowerPoint** on both **Windows** (COM / ROT via `pywin32`) and **macOS** (Apple Events via `osascript`).
 
-Unlike file-based libraries (`openpyxl`, `python-docx`, `python-pptx`), this skill attaches directly to your **already-open Office windows**, so changes (data writes, live formulas, formatting, tables, slides) appear immediately on screen without file-locking errors.
+Unlike file-based libraries (`openpyxl`, `python-docx`, `python-pptx`), this attaches directly to your **already-open Office windows**, so changes (data writes, live formulas, formatting, charts, tables, slides) appear immediately on screen without file-locking errors.
 
 ## Requirements
 
-* **Windows 10/11**: Microsoft Office desktop + Python 3.10+ (or [`uv`](https://docs.astral.sh/uv/)) + `pywin32`
-* **macOS**: Microsoft Office for Mac + Python 3.10+ (uses built-in `/usr/bin/osascript`; no extra `pip` packages required)
+* **Windows 10/11**: Microsoft Office desktop + Python 3.10+ (or [`uv`](https://docs.astral.sh/uv/)) + `pywin32` + `mcp`
+* **macOS**: Microsoft Office for Mac + Python 3.10+ (`osascript` is built-in; install `mcp` if using the MCP server)
 
 ## Installation
 
@@ -30,13 +30,52 @@ uv pip install --python .\.venv\Scripts\python.exe -r requirements.txt
 
 ```bash
 git clone https://github.com/NAOT2908/office-com-realtime.git "$HOME/.gemini/config/skills/office-com-realtime"
+cd "$HOME/.gemini/config/skills/office-com-realtime"
+
+# Optional (only needed if you want to register the MCP server on macOS)
+python3 -m venv .venv
+./.venv/bin/pip install -r requirements.txt
 ```
 
-No virtual environment or `pip install` is needed on macOS.
+## Enable Direct Live Access via MCP (`mcp_config.json`) — Recommended on Windows
 
-## Quick Verification
+On Windows, agent shell commands (`run_command`) may execute inside an isolated Windows Desktop (`WinSta0\exebox-*`), which isolates ROT/COM from your interactive Excel window on `WinSta0\Default`. Registering `scripts/mcp_server.py` in `~/.gemini/config/mcp_config.json` lets the Antigravity Language Server run the MCP server directly on your desktop so edits appear live on screen.
 
-Open an Excel workbook, Word document, or PowerPoint presentation, then run:
+Add to `C:\Users\<YOUR_USER>\.gemini\config\mcp_config.json` (Windows):
+
+```json
+{
+  "mcpServers": {
+    "office-com-realtime": {
+      "command": "C:\\Users\\<YOUR_USER>\\.gemini\\config\\skills\\office-com-realtime\\.venv\\Scripts\\python.exe",
+      "args": [
+        "C:\\Users\\<YOUR_USER>\\.gemini\\config\\skills\\office-com-realtime\\scripts\\mcp_server.py"
+      ]
+    }
+  }
+}
+```
+
+Or on macOS (`~/.gemini/config/mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "office-com-realtime": {
+      "command": "/Users/<YOUR_USER>/.gemini/config/skills/office-com-realtime/.venv/bin/python",
+      "args": [
+        "/Users/<YOUR_USER>/.gemini/config/skills/office-com-realtime/scripts/mcp_server.py"
+      ]
+    }
+  }
+}
+```
+
+Then open **Additional Options (`...`) > MCP Servers** in Antigravity and refresh (or restart Antigravity) to load the 20 Office tools (`office_list`, `excel_*`, `word_*`, `ppt_*`).
+
+## Quick CLI Verification
+
+Open an Excel workbook, Word document, or PowerPoint presentation, then run in your normal terminal:
 
 * **Windows**:
   ```powershell
@@ -47,10 +86,9 @@ Open an Excel workbook, Word document, or PowerPoint presentation, then run:
   python3 "$HOME/.gemini/config/skills/office-com-realtime/scripts/com_rot.py" list
   ```
 
-You should see JSON listing your currently open Office files.
+## Included Scripts
 
-## Included CLI Tools (Identical CLI on Windows & macOS)
-
+* `scripts/mcp_server.py` — Cross-platform Stdio MCP server exposing 20 live Office tools (`office_list`, `excel_*`, `word_*`, `ppt_*`).
 * `scripts/com_rot.py` — Discover open Office files (`list`) across Windows ROT/COM or macOS Apple Events.
 * `scripts/mac_osa.py` — macOS AppleScript (`osascript`) backend for Excel, Word, and PowerPoint.
 * `scripts/excel_tool.py` — `inspect`, `read`, `write`, `formula`, `format`, `add-sheet`, `save`.
@@ -60,5 +98,5 @@ You should see JSON listing your currently open Office files.
 ## Troubleshooting Tips
 
 * **Windows — Excel busy (`RPC_E_CALL_REJECTED`)**: Finish typing inside the active cell (press `Enter` or `Esc`) or close any open modal dialog.
-* **Windows — Empty ROT list**: Make sure Office and your IDE/terminal run at the **same privilege level** (both Standard User, not one elevated as Administrator and the other not).
+* **Windows — Empty ROT list**: Run Office and Antigravity at the **same privilege level** (both Standard User, not Run as Administrator), and use the MCP server rather than an isolated `run_command` shell.
 * **macOS — Permission denied (`-1743`)**: Open **System Settings -> Privacy & Security -> Automation** and allow your terminal/IDE to control Microsoft Excel, Word, and PowerPoint.
