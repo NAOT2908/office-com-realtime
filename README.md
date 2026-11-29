@@ -95,6 +95,18 @@ Open an Excel workbook, Word document, or PowerPoint presentation, then run in y
 * `scripts/word_tool.py` — `inspect`, `read`, `append`, `replace`, `add-table`, `save`.
 * `scripts/ppt_tool.py` — `inspect`, `read`, `add-slide`, `set-text`, `save`.
 
+## Safety
+
+Edits made through COM clear Office's Undo history, so the Windows server adds guard rails:
+
+* **No guessing the target file**: write tools require the file name when several documents are open, and reject names that match more than one file (e.g. `"Book"` when both `Book1` and `Book2` are open).
+* **Automatic backups**: before editing, a copy is saved to `~/.office-com-realtime/backups/` (at most one per document every 10 minutes, newest 20 kept). `office_backup` forces one. The live document is never re-pointed or modified.
+  * `OFFICE_RT_BACKUP=off` disables backups; `OFFICE_RT_BACKUP_DIR`, `OFFICE_RT_BACKUP_INTERVAL` (seconds) and `OFFICE_RT_BACKUP_KEEP` tune them. Set them in the `env` block of `mcp_config.json`.
+* **Text-safe writes**: `excel_write` accepts `text_columns` / `as_text` so codes like `001` or long barcodes stay exact, warns about values Excel would convert, and returns the overwritten cells as `previous` for a quick undo.
+* **Readable errors**: tool errors reach the agent with their real message instead of a generic "Error executing tool".
+
+Backups, strict targeting and `text_columns` are Windows (COM) features. The macOS backend is unchanged.
+
 ## Troubleshooting Tips
 
 * **Windows — Excel busy (`RPC_E_CALL_REJECTED`)**: Finish typing inside the active cell (press `Enter` or `Esc`) or close any open modal dialog.

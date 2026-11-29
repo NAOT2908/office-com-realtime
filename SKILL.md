@@ -19,7 +19,7 @@ errors:
 
 ## Transport Priority: Prefer MCP Tools First
 
-If the `office-com-realtime` **MCP server tools** (`office_list`, `excel_inspect`, `excel_read`, `excel_write`, `excel_formula`, `excel_format`, `excel_add_sheet`, `excel_add_chart`, `excel_save`, `word_*`, `ppt_*`) are available in your toolset, **always use them first** instead of shelling out via `run_command`.
+If the `office-com-realtime` **MCP server tools** (`office_list`, `office_backup`, `excel_inspect`, `excel_read`, `excel_write`, `excel_formula`, `excel_format`, `excel_add_sheet`, `excel_add_chart`, `excel_save`, `word_*`, `ppt_*`) are available in your toolset, **always use them first** instead of shelling out via `run_command`.
 
 Why: On Windows, `run_command` may execute inside an isolated Windows Desktop (`WinSta0\exebox-*`) where ROT/COM cannot see the user's interactive Office windows on `WinSta0\Default`. The MCP server is spawned directly by the Antigravity Language Server on the user's desktop, giving true live realtime access.
 
@@ -67,6 +67,18 @@ python3 "$HOME/.gemini/config/skills/office-com-realtime/scripts/com_rot.py" lis
    - Use MCP tools (`excel_write`, `excel_formula`, `excel_format`, `excel_add_chart`, `word_append`, `word_add_table`, `ppt_add_slide`, etc.) or the matching CLI subcommands.
    - For advanced Windows-only features (PivotTables, Conditional Formatting, VBA), import `com_rot` (`sys.path.insert(0, os.path.expandvars(r"%USERPROFILE%\.gemini\config\skills\office-com-realtime\scripts"))`).
 4. **Verify**: Read back calculated Excel values, Word text, or PowerPoint slide shapes after editing to confirm formulas and layout succeeded.
+
+## Safety Rules (edits cannot be undone with Ctrl+Z)
+
+COM edits clear Office's Undo history, so these rules protect the user's open files:
+
+* **Always name the target file on writes.** Pass `workbook` / `doc` / `pres` using the exact name from `office_list()` (e.g. `"Sales_2026.xlsx"`). Write tools refuse to guess when more than one document is open, and refuse a vague name that matches several files. If you get `AmbiguousTargetError`, re-run `office_list()` and retry with the exact name; never fall back to "whatever is active".
+* **Backups are automatic.** Before the first edit of a document (then at most every 10 minutes), the server saves a copy to `~/.office-com-realtime/backups/` and returns it as `backup` in the result. Call `office_backup(app, target)` yourself before large or risky changes (bulk replace, rewriting a sheet, deleting content). If `backup.status` is `failed`, tell the user before making large edits. Word backups of unsaved documents contain the body only, without headers/footers.
+* **Keep codes and IDs as text.** `excel_write` converts `"001"`, `"1/2"` and 16+ digit numbers unless told otherwise. For code/ID/barcode/phone/tax-number columns (e.g. Odoo `default_code`, `barcode`, `ref`), pass `text_columns="A,D"` (sheet column letters) or `as_text=true`. If the result contains `warnings`, fix the write instead of ignoring them.
+* **Undo a bad write** by writing the returned `previous` array back to `written_range`. For larger ranges, or for format/structure changes, point the user to the `backup` file.
+* **Formulas**: `excel_formula` writes via `Formula2`, so dynamic arrays (`FILTER`, `UNIQUE`, `SORT`) spill; the result reports `spill_range`. Leave room below/right of the cell for the spill.
+* **Reads can be truncated.** If `excel_read` returns `truncated: true`, read the remaining rows with an explicit `cell_range` before drawing conclusions.
+* **Formatting**: in `excel_format`, omit `bold`/`italic` to leave them unchanged and pass `false` to remove them.
 
 ## Core Rules
 

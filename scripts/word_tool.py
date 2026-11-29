@@ -18,6 +18,7 @@ from com_rot import (  # noqa: E402
     configure_utf8_stdio,
     get_word_document,
     print_json,
+    safe_backup,
     rgb_to_ole,
 )
 
@@ -255,13 +256,18 @@ def main() -> int:
         "add-table": cmd_add_table,
         "save": cmd_save,
     }
+    mutating = args.command in {"append", "replace", "add-table"}
     with com_context():
         app, doc = get_word_document(
             target=args.doc,
             open_path=args.open_path,
             create_new=args.new,
+            strict=mutating or args.command == "save",
         )
+        backup = safe_backup("word", doc) if mutating and not args.new else None
         result = handlers[args.command](app, doc, args)
+        if backup:
+            result["backup"] = backup
         print_json(result)
     return 0
 

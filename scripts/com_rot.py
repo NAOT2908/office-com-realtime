@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import datetime as dt
+import hashlib
 import json
 import os
+import re
+import shutil
 import sys
 import time
 from typing import Any, Callable, Iterable, TypeVar
@@ -40,6 +43,25 @@ APP_PROGIDS = {
     "word": "Word.Application",
     "powerpoint": "PowerPoint.Application",
 }
+
+APP_COLLECTIONS = {
+    "excel": "Workbooks",
+    "word": "Documents",
+    "powerpoint": "Presentations",
+}
+
+DEFAULT_EXTENSIONS = {
+    "excel": ".xlsx",
+    "word": ".docx",
+    "powerpoint": ".pptx",
+}
+
+# Excel's hidden personal macro workbook must never count as a "user" document.
+_HIDDEN_DOC_NAMES = {"personal.xlsb", "personal.xls"}
+
+
+class AmbiguousTargetError(LookupError):
+    """Raised when a target name matches more than one open document."""
 
 
 def configure_utf8_stdio() -> None:
@@ -128,18 +150,33 @@ def _normalize_path(path: str | None) -> str:
         return os.path.normcase(path)
 
 
-def _matches_target(name: str, full_name: str, target: str) -> bool:
-    t = target.strip().lower()
+MATCH_EXACT_PATH = 4
+MATCH_EXACT_NAME = 3
+MATCH_NAME_NO_EXT = 2
+MATCH_SUBSTRING = 1
+
+
+def _match_score(name: str, full_name: str, target: str) -> int:
+    """Score how well an open document matches a target (0 = no match).
+
+    Exact path > exact file name > file name without extension > substring.
+    Only the best score wins, and a tie at the best score is ambiguous.
+    """
+    t = target.strip()
     if not t:
-        return False
-    norm_t = _normalize_path(target)
-    return (
-        name.lower() == t
-        or full_name.lower() == t
-        or _normalize_path(full_name) == norm_t
-        or t in name.lower()
-        or t in full_name.lower()
-    )
+        return 0
+    tl = t.lower()
+    nl = name.lower()
+    fl = full_name.lower()
+    if fl == tl or (os.path.isabs(t) and _normalize_path(full_name) == _normalize_path(t)):
+        return MATCH_EXACT_PATH
+    if nl == tl:
+        return MATCH_EXACT_NAME
+    if os.path.splitext(nl)[0] == tl:
+        return MATCH_NAME_NO_EXT
+    if tl in nl or tl in fl:
+        return MATCH_SUBSTRING
+    return 0
 
 
 def _classify_display_name(display_name: str) -> str | None:
@@ -303,25 +340,83 @@ def list_rot_office_objects() -> dict[str, list[dict[str, Any]]]:
     return results
 
 
-def _find_in_rot(app_key: str, target: str) -> Any | None:
+def _is_user_document(app_key: str, name: str, obj: Any) -> bool:
+    """False for hidden helper documents (e.g. Excel PERSONAL.XLSB) that users never edit."""
+    if name.lower() in _HIDDEN_DOC_NAMES:
+        return False
+    if app_key == "excel":
+        try:
+            windows = obj.Windows
+            count = int(windows.Count)
+            if count == 0:
+                return False
+            return any(bool(windows.Item(i).Visible) for i in range(1, count + 1))
+        except Exception:
+            return True
+    return True
+
+
+def _iter_candidates(app_key: str) -> Iterable[tuple[str, str, Any]]:
+    """Yield unique (name, full_name, document) for every open document of an app (ROT + active app)."""
+    seen: set[str] = set()
     for display_name, obj in _iter_rot_entries():
         if _classify_display_name(display_name) != app_key:
             continue
         try:
             name = com_retry(lambda: str(obj.Name))
             full_name = com_retry(lambda: str(obj.FullName)) or display_name
-            if _matches_target(name, full_name, target):
-                return obj
         except Exception:
             continue
-    return None
+        key = _doc_key(name, full_name)
+        if key in seen:
+            continue
+        seen.add(key)
+        yield name, full_name, obj
+
+    app = _get_active_app(APP_PROGIDS[app_key])
+    if app is None:
+        return
+    try:
+        coll = getattr(app, APP_COLLECTIONS[app_key])
+        count = com_retry(lambda: int(coll.Count))
+    except Exception:
+        return
+    for idx in range(1, count + 1):
+        try:
+            item = coll.Item(idx)
+            name = com_retry(lambda: str(item.Name))
+            full_name = com_retry(lambda: str(item.FullName))
+        except Exception:
+            continue
+        key = _doc_key(name, full_name)
+        if key in seen:
+            continue
+        seen.add(key)
+        yield name, full_name, item
 
 
-def _find_first_in_rot(app_key: str) -> Any | None:
-    for display_name, obj in _iter_rot_entries():
-        if _classify_display_name(display_name) == app_key:
-            return obj
-    return None
+def _select_by_target(app_key: str, target: str, min_score: int = MATCH_SUBSTRING) -> Any | None:
+    """Return the single best-matching open document, None if nothing matches.
+
+    Raises AmbiguousTargetError when several documents tie for the best score, so
+    a vague target such as "Book" never silently edits the wrong file.
+    """
+    scored: list[tuple[int, str, str, Any]] = []
+    for name, full_name, obj in _iter_candidates(app_key):
+        score = _match_score(name, full_name, target)
+        if score >= min_score:
+            scored.append((score, name, full_name, obj))
+    if not scored:
+        return None
+    best = max(s[0] for s in scored)
+    top = [s for s in scored if s[0] == best]
+    if len(top) > 1:
+        names = ", ".join(repr(s[2]) for s in top)
+        raise AmbiguousTargetError(
+            f"Target {target!r} matches {len(top)} open {app_key} documents: {names}. "
+            "Pass the exact file name or full path."
+        )
+    return top[0][3]
 
 
 def _get_office_document(
@@ -333,8 +428,14 @@ def _get_office_document(
     target: str | None = None,
     open_path: str | None = None,
     create_new: bool = False,
+    strict: bool = False,
 ) -> tuple[Any, Any]:
-    """Resolve a target open document in ROT/active app, open a path, or create new."""
+    """Resolve a target open document in ROT/active app, open a path, or create new.
+
+    strict=True (used for every write): when no target is given and more than one
+    user document is open, raise instead of guessing from the active window, because
+    the user may switch windows while the agent is working.
+    """
     prog_id = APP_PROGIDS[app_key]
     label = app_key.capitalize()
 
@@ -342,16 +443,9 @@ def _get_office_document(
         abs_path = os.path.abspath(open_path)
         if not os.path.exists(abs_path):
             raise FileNotFoundError(f"File not found: {abs_path}")
-        existing = _find_in_rot(app_key, abs_path)
+        existing = _select_by_target(app_key, abs_path, min_score=MATCH_EXACT_PATH)
         if existing is not None:
             return existing.Application, existing
-        app = _get_active_app(prog_id)
-        if app is not None:
-            coll = getattr(app, coll_attr)
-            for idx in range(1, com_retry(lambda: int(coll.Count)) + 1):
-                item = coll.Item(idx)
-                if _matches_target(str(item.Name), str(item.FullName), abs_path):
-                    return app, item
         app, _ = _get_or_launch_app(app_key)
         doc = com_retry(lambda: open_fn(app, abs_path))
         return app, doc
@@ -362,17 +456,22 @@ def _get_office_document(
         return app, doc
 
     if target:
-        rot_doc = _find_in_rot(app_key, target)
-        if rot_doc is not None:
-            return rot_doc.Application, rot_doc
-        app = _get_active_app(prog_id)
-        if app is not None:
-            coll = getattr(app, coll_attr)
-            for idx in range(1, com_retry(lambda: int(coll.Count)) + 1):
-                item = coll.Item(idx)
-                if _matches_target(str(item.Name), str(item.FullName), target):
-                    return app, item
+        doc = _select_by_target(app_key, target)
+        if doc is not None:
+            return doc.Application, doc
         raise LookupError(f"No open {label} document matching {target!r} was found in ROT or active {label}.")
+
+    if strict:
+        user_docs = [(n, f, o) for n, f, o in _iter_candidates(app_key) if _is_user_document(app_key, n, o)]
+        if len(user_docs) == 1:
+            doc = user_docs[0][2]
+            return doc.Application, doc
+        if len(user_docs) > 1:
+            names = ", ".join(repr(n) for n, _, _ in user_docs)
+            raise AmbiguousTargetError(
+                f"{len(user_docs)} {label} documents are open ({names}). "
+                "Pass the target document name explicitly for write operations."
+            )
 
     app = _get_active_app(prog_id)
     if app is not None:
@@ -383,17 +482,104 @@ def _get_office_document(
         if com_retry(lambda: int(coll.Count)) > 0:
             return app, coll.Item(1)
 
-    rot_doc = _find_first_in_rot(app_key)
-    if rot_doc is not None:
-        return rot_doc.Application, rot_doc
+    for _, _, doc in _iter_candidates(app_key):
+        return doc.Application, doc
 
     raise LookupError(f"No open {label} document found. Open one first, or pass --open <path> / --new.")
+
+
+def _backup_dir() -> str:
+    return os.environ.get("OFFICE_RT_BACKUP_DIR") or os.path.join(
+        os.path.expanduser("~"), ".office-com-realtime", "backups"
+    )
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def backup_document(app_key: str, doc: Any, force: bool = False) -> dict[str, Any] | None:
+    """Save a copy of an open document before the agent edits it (COM edits clear Undo).
+
+    The live document is never re-pointed or modified. Backups are throttled to one per
+    document every OFFICE_RT_BACKUP_INTERVAL seconds (default 600) and only the newest
+    OFFICE_RT_BACKUP_KEEP (default 20) per document are kept. Set OFFICE_RT_BACKUP=off
+    to disable. Returns None when disabled.
+    """
+    if os.environ.get("OFFICE_RT_BACKUP", "on").strip().lower() in ("0", "off", "false", "no"):
+        return None
+
+    name = com_retry(lambda: str(doc.Name))
+    full_name = com_retry(lambda: str(doc.FullName))
+    stem, ext = os.path.splitext(name)
+    if ext.lower() not in OFFICE_EXTENSIONS[app_key]:
+        stem, ext = name, DEFAULT_EXTENSIONS[app_key]
+    tag = hashlib.sha1(_doc_key(name, full_name).encode("utf-8")).hexdigest()[:8]
+    safe_stem = re.sub(r"[^\w\-. ]", "_", stem)[:60] or "document"
+    prefix = f"{safe_stem}__{tag}__"
+
+    bdir = _backup_dir()
+    os.makedirs(bdir, exist_ok=True)
+    existing = sorted(
+        (os.path.join(bdir, f) for f in os.listdir(bdir) if f.startswith(prefix)),
+        key=os.path.getmtime,
+    )
+    interval = _env_int("OFFICE_RT_BACKUP_INTERVAL", 600)
+    if not force and existing and time.time() - os.path.getmtime(existing[-1]) < interval:
+        return {"status": "recent_backup_exists", "path": existing[-1]}
+
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(bdir, f"{prefix}{stamp}{ext.lower()}")
+    n = 1
+    while os.path.exists(path) or os.path.exists(os.path.splitext(path)[0] + ".docx"):
+        path = os.path.join(bdir, f"{prefix}{stamp}-{n}{ext.lower()}")
+        n += 1
+
+    if app_key in ("excel", "powerpoint"):
+        com_retry(lambda: doc.SaveCopyAs(path))
+        method = "SaveCopyAs"
+    else:
+        # Word has no SaveCopyAs. Copy the file when disk matches the document,
+        # otherwise export the whole body (unsaved edits included) as .docx.
+        method = ""
+        if os.path.isabs(full_name) and os.path.isfile(full_name):
+            try:
+                if bool(com_retry(lambda: doc.Saved)):
+                    shutil.copy2(full_name, path)
+                    method = "file_copy"
+            except Exception:
+                method = ""
+        if not method:
+            path = os.path.splitext(path)[0] + ".docx"
+            com_retry(lambda: doc.Content.ExportFragment(path, 16))  # wdFormatDocumentDefault
+            method = "ExportFragment (body only; headers/footers not included)"
+
+    keep = max(1, _env_int("OFFICE_RT_BACKUP_KEEP", 20))
+    existing.append(path)
+    for old in existing[:-keep]:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+    return {"status": "created", "path": path, "method": method}
+
+
+def safe_backup(app_key: str, doc: Any, force: bool = False) -> dict[str, Any] | None:
+    """backup_document() that reports failures instead of raising, so an edit is never blocked silently."""
+    try:
+        return backup_document(app_key, doc, force=force)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "failed", "error": str(exc)}
 
 
 def get_excel_workbook(
     target: str | None = None,
     open_path: str | None = None,
     create_new: bool = False,
+    strict: bool = False,
 ) -> tuple[Any, Any]:
     """Return (Excel.Application, Workbook) attached via ROT or active app."""
     return _get_office_document(
@@ -405,6 +591,7 @@ def get_excel_workbook(
         target=target,
         open_path=open_path,
         create_new=create_new,
+        strict=strict,
     )
 
 
@@ -412,6 +599,7 @@ def get_word_document(
     target: str | None = None,
     open_path: str | None = None,
     create_new: bool = False,
+    strict: bool = False,
 ) -> tuple[Any, Any]:
     """Return (Word.Application, Document) attached via ROT or active app."""
     return _get_office_document(
@@ -423,6 +611,7 @@ def get_word_document(
         target=target,
         open_path=open_path,
         create_new=create_new,
+        strict=strict,
     )
 
 
@@ -430,6 +619,7 @@ def get_ppt_presentation(
     target: str | None = None,
     open_path: str | None = None,
     create_new: bool = False,
+    strict: bool = False,
 ) -> tuple[Any, Any]:
     """Return (PowerPoint.Application, Presentation) attached via ROT or active app."""
     return _get_office_document(
@@ -441,6 +631,7 @@ def get_ppt_presentation(
         target=target,
         open_path=open_path,
         create_new=create_new,
+        strict=strict,
     )
 
 

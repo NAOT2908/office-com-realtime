@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from typing import Any
 
@@ -20,6 +21,7 @@ from com_rot import (  # noqa: E402
     get_excel_workbook,
     print_json,
     rgb_to_ole,
+    safe_backup,
 )
 
 ALIGN_MAP = {
@@ -29,6 +31,71 @@ ALIGN_MAP = {
 }
 
 BORDER_EDGES = (7, 8, 9, 10, 11, 12)  # Left, Top, Bottom, Right, InsideV, InsideH
+
+# Commands that change the workbook: they require an unambiguous target and take a backup first.
+MUTATING_COMMANDS = {"write", "formula", "format", "add-sheet"}
+
+# excel_write returns the overwritten cells (as formulas) when the range is at most this big.
+PREVIOUS_VALUES_CELL_LIMIT = 2000
+
+DISP_E_UNKNOWNNAME = -2147352570
+DISP_E_MEMBERNOTFOUND = -2147352573
+
+_RISKY_PATTERNS = (
+    (re.compile(r"^0\d+$"), "leading zero will be dropped (Excel converts it to a number)"),
+    (re.compile(r"^\d{16,}$"), "more than 15 digits: Excel keeps only 15 significant digits"),
+    (re.compile(r"^\d{1,4}[/\-.]\d{1,2}([/\-.]\d{1,4})?$"), "may be auto-converted to a date"),
+)
+
+
+def _col_index(letters: str) -> int:
+    letters = letters.strip().upper()
+    if not letters.isalpha():
+        raise ValueError(f"Invalid column letter: {letters!r}")
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - 64)
+    return idx
+
+
+def _col_letter(idx: int) -> str:
+    out = ""
+    while idx > 0:
+        idx, rem = divmod(idx - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def _parse_text_columns(spec: str | None) -> set[int]:
+    if not spec:
+        return set()
+    return {_col_index(p) for p in spec.split(",") if p.strip()}
+
+
+def _to_text(value: Any) -> Any:
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _is_unknown_member(exc: Exception) -> bool:
+    if isinstance(exc, AttributeError):
+        return True
+    return getattr(exc, "hresult", None) in (DISP_E_UNKNOWNNAME, DISP_E_MEMBERNOTFOUND)
+
+
+def _get_formulas(rng: Any) -> Any:
+    """Read Formula2 (dynamic-array aware) and fall back to Formula on older Excel."""
+    try:
+        return com_retry(lambda: rng.Formula2)
+    except Exception as exc:  # noqa: BLE001
+        if not _is_unknown_member(exc):
+            raise
+        return com_retry(lambda: rng.Formula)
 
 
 def _resolve_sheet(wb: Any, sheet_name: str | None) -> Any:
@@ -106,22 +173,52 @@ def cmd_read(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
     if args.range:
         rng = com_retry(lambda: ws.Range(args.range))
     else:
-        used = com_retry(lambda: ws.UsedRange)
-        max_rows = min(int(used.Rows.Count), args.max_rows)
-        max_cols = min(int(used.Columns.Count), args.max_cols)
-        top_left = used.Cells(1, 1)
-        bottom_right = used.Cells(max_rows, max_cols)
-        rng = ws.Range(top_left, bottom_right)
+        rng = com_retry(lambda: ws.UsedRange)
+
+    total_rows = com_retry(lambda: int(rng.Rows.Count))
+    total_cols = com_retry(lambda: int(rng.Columns.Count))
+    single_area = com_retry(lambda: int(rng.Areas.Count)) == 1
+    truncated = single_area and (total_rows > args.max_rows or total_cols > args.max_cols)
+    if truncated:
+        rng = ws.Range(rng.Cells(1, 1), rng.Cells(min(total_rows, args.max_rows), min(total_cols, args.max_cols)))
 
     addr = _range_address(rng)
-    raw = com_retry(lambda: rng.Formula if args.formulas else rng.Value)
-    return {
+    raw = _get_formulas(rng) if args.formulas else com_retry(lambda: rng.Value)
+    result: dict[str, Any] = {
         "workbook": com_retry(lambda: str(wb.Name)),
         "sheet": com_retry(lambda: str(ws.Name)),
         "range": addr,
         "mode": "formulas" if args.formulas else "values",
+        "truncated": truncated,
         "data": _normalize_2d_values(raw),
     }
+    if truncated:
+        result["total_rows"] = total_rows
+        result["total_cols"] = total_cols
+        result["hint"] = "Data was cut to max_rows/max_cols. Read the rest with an explicit range."
+    return result
+
+
+def _scan_risky_values(
+    rows: list[list[Any]], r1: int, c1: int, text_cols: set[int], as_text: bool
+) -> list[str]:
+    """Warn about strings Excel will silently convert when written as Value."""
+    if as_text:
+        return []
+    warnings: list[str] = []
+    for i, row in enumerate(rows):
+        for j, val in enumerate(row):
+            col = c1 + j
+            if col in text_cols or not isinstance(val, str):
+                continue
+            for pattern, reason in _RISKY_PATTERNS:
+                if pattern.match(val.strip()):
+                    warnings.append(f"{_col_letter(col)}{r1 + i} {val!r}: {reason}")
+                    break
+            if len(warnings) >= 10:
+                warnings.append("... more risky values omitted. Use as_text or text_columns for code/ID columns.")
+                return warnings
+    return warnings
 
 
 def cmd_write(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
@@ -129,11 +226,35 @@ def cmd_write(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
     rows = _load_json_payload(args.json, args.json_file)
     n_rows = len(rows)
     n_cols = len(rows[0])
+    as_text = bool(getattr(args, "as_text", False))
+    text_cols = _parse_text_columns(getattr(args, "text_columns", None))
+
+    start_cell = com_retry(lambda: ws.Range(args.start))
+    r1 = com_retry(lambda: int(start_cell.Row))
+    c1 = com_retry(lambda: int(start_cell.Column))
+    target_rng = ws.Range(start_cell, ws.Cells(r1 + n_rows - 1, c1 + n_cols - 1))
+
+    if as_text or text_cols:
+        rows = [
+            [_to_text(v) if (as_text or c1 + j in text_cols) else v for j, v in enumerate(row)]
+            for row in rows
+        ]
+    warnings = _scan_risky_values(rows, r1, c1, text_cols, as_text)
+
+    previous = None
+    if n_rows * n_cols <= PREVIOUS_VALUES_CELL_LIMIT:
+        try:
+            previous = _normalize_2d_values(_get_formulas(target_rng))
+        except Exception:
+            previous = None
 
     with excel_batch_mode(app, realtime=not args.fast):
-        start_cell = com_retry(lambda: ws.Range(args.start))
-        end_cell = ws.Cells(start_cell.Row + n_rows - 1, start_cell.Column + n_cols - 1)
-        target_rng = ws.Range(start_cell, end_cell)
+        if as_text:
+            com_retry(lambda: setattr(target_rng, "NumberFormat", "@"))
+        else:
+            for col in sorted(c for c in text_cols if c1 <= c < c1 + n_cols):
+                col_rng = ws.Range(ws.Cells(r1, col), ws.Cells(r1 + n_rows - 1, col))
+                com_retry(lambda r=col_rng: setattr(r, "NumberFormat", "@"))
         payload = tuple(tuple(r) for r in rows)
         com_retry(lambda: setattr(target_rng, "Value", payload[0][0] if (n_rows == 1 and n_cols == 1) else payload))
         if not args.no_select:
@@ -144,7 +265,7 @@ def cmd_write(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
                 pass
         addr = _range_address(target_rng)
 
-    return {
+    result: dict[str, Any] = {
         "status": "ok",
         "workbook": com_retry(lambda: str(wb.Name)),
         "sheet": com_retry(lambda: str(ws.Name)),
@@ -152,6 +273,15 @@ def cmd_write(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
         "rows": n_rows,
         "cols": n_cols,
     }
+    if warnings:
+        result["warnings"] = warnings
+    if previous is not None:
+        result["previous"] = previous
+        result["previous_hint"] = "To undo, write 'previous' back to written_range (Excel Undo does not cover COM edits)."
+    else:
+        result["previous"] = None
+        result["previous_hint"] = f"Range larger than {PREVIOUS_VALUES_CELL_LIMIT} cells; use the backup file to undo."
+    return result
 
 
 def cmd_formula(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
@@ -160,30 +290,88 @@ def cmd_formula(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
     if not target_ref:
         raise ValueError("Provide --cell or --range.")
     rng = com_retry(lambda: ws.Range(target_ref))
-    com_retry(lambda: setattr(rng, "Formula", args.expr))
+
+    # Formula2 keeps dynamic-array semantics (FILTER/UNIQUE/SORT spill).
+    # Plain .Formula adds implicit intersection '@' and returns a single value.
+    prop = "Formula2"
+    try:
+        com_retry(lambda: setattr(rng, "Formula2", args.expr))
+    except Exception as exc:  # noqa: BLE001
+        if not _is_unknown_member(exc):
+            raise
+        prop = "Formula"
+        com_retry(lambda: setattr(rng, "Formula", args.expr))
     try:
         com_retry(lambda: app.Calculate())
     except Exception:
         pass
     val = com_retry(lambda: rng.Value)
-    return {
+    result: dict[str, Any] = {
         "status": "ok",
         "sheet": com_retry(lambda: str(ws.Name)),
         "range": _range_address(rng),
         "formula": args.expr,
+        "property": prop,
         "value": _normalize_2d_values(val) if isinstance(val, tuple) else val,
     }
+    try:
+        first = rng.Cells(1, 1)
+        if bool(first.HasSpill):
+            result["spill_range"] = _range_address(first.SpillingToRange)
+    except Exception:
+        pass
+    return result
+
+
+def _apply_freeze(app: Any, wb: Any, ws: Any, freeze_cell: str) -> None:
+    """Freeze panes at freeze_cell, then restore the user's sheet, selection and scroll."""
+    prev_sheet = com_retry(lambda: wb.ActiveSheet)
+    prev_sel = None
+    try:
+        prev_sel = app.Selection
+        _ = prev_sel.Address  # only restore when the selection is a Range
+    except Exception:
+        prev_sel = None
+
+    com_retry(lambda: wb.Activate())
+    com_retry(lambda: ws.Activate())
+    win = app.ActiveWindow
+    prev_scroll = (int(win.ScrollRow), int(win.ScrollColumn))
+    if bool(win.FreezePanes):
+        win.FreezePanes = False
+    # FreezePanes is relative to the visible top-left cell, so scroll home first.
+    win.ScrollRow = 1
+    win.ScrollColumn = 1
+    com_retry(lambda: ws.Range(freeze_cell).Select())
+    win.FreezePanes = True
+
+    try:
+        com_retry(lambda: prev_sheet.Activate())
+        if prev_sel is not None and str(prev_sel.Worksheet.Name) == str(prev_sheet.Name):
+            prev_sel.Select()
+        win.ScrollRow = max(prev_scroll[0], 1)
+        win.ScrollColumn = max(prev_scroll[1], 1)
+    except Exception:
+        pass
 
 
 def cmd_format(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
     ws = _resolve_sheet(wb, args.sheet)
     rng = com_retry(lambda: ws.Range(args.range))
+    bold = getattr(args, "bold", None)
+    italic = getattr(args, "italic", None)
+    border_color = getattr(args, "border_color", None)
+    row_height = getattr(args, "row_height", None) or 0
+    autofit_padding = getattr(args, "autofit_padding", None) or 0
+    autofilter = bool(getattr(args, "autofilter", False))
+    freeze_cell = getattr(args, "freeze_cell", None)
 
     with excel_batch_mode(app, realtime=not args.fast):
-        if args.bold:
-            com_retry(lambda: setattr(rng.Font, "Bold", True))
-        if args.italic:
-            com_retry(lambda: setattr(rng.Font, "Italic", True))
+        # None = leave unchanged, True/False = set (so bold can also be removed).
+        if bold is not None:
+            com_retry(lambda: setattr(rng.Font, "Bold", bool(bold)))
+        if italic is not None:
+            com_retry(lambda: setattr(rng.Font, "Italic", bool(italic)))
         if args.font_name:
             com_retry(lambda: setattr(rng.Font, "Name", args.font_name))
         if args.font_size:
@@ -197,15 +385,33 @@ def cmd_format(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
         if args.align:
             com_retry(lambda: setattr(rng, "HorizontalAlignment", ALIGN_MAP[args.align]))
         if args.borders:
+            ole_border = rgb_to_ole(border_color) if border_color else None
             for edge in BORDER_EDGES:
                 try:
                     border = rng.Borders(edge)
                     border.LineStyle = 1  # xlContinuous
                     border.Weight = 2     # xlThin
+                    if ole_border is not None:
+                        border.Color = ole_border
                 except Exception:
                     pass
         if args.autofit:
             com_retry(lambda: rng.EntireColumn.AutoFit())
+            if autofit_padding > 0:
+                for col_idx in range(1, int(rng.Columns.Count) + 1):
+                    col = rng.Columns(col_idx)
+                    col.ColumnWidth = float(col.ColumnWidth) + autofit_padding
+        if row_height > 0:
+            com_retry(lambda: setattr(rng.Rows, "RowHeight", row_height))
+        if autofilter:
+            try:
+                if not bool(ws.AutoFilterMode):  # AutoFilter() toggles, so only call it when off
+                    rng.AutoFilter()
+            except Exception:
+                pass
+
+    if freeze_cell:
+        _apply_freeze(app, wb, ws, freeze_cell)
 
     return {
         "status": "ok",
@@ -278,6 +484,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_write.add_argument("--json", help="2D JSON array string.")
     p_write.add_argument("--json-file", help="Path to JSON file containing 2D array.")
     p_write.add_argument("--no-select", action="store_true", help="Do not select written range.")
+    p_write.add_argument("--as-text", action="store_true", help="Write every cell as text (NumberFormat '@').")
+    p_write.add_argument("--text-columns", help="Sheet column letters to keep as text, e.g. 'A,D' (codes, barcodes, IDs).")
 
     p_formula = sub.add_parser("formula", help="Write an Excel formula to a cell or range.")
     p_formula.add_argument("--cell", help="Target cell e.g. C2.")
@@ -286,8 +494,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fmt = sub.add_parser("format", help="Format a cell range realtime.")
     p_fmt.add_argument("--range", required=True, help="Range e.g. A1:D1.")
-    p_fmt.add_argument("--bold", action="store_true")
-    p_fmt.add_argument("--italic", action="store_true")
+    p_fmt.add_argument("--bold", action=argparse.BooleanOptionalAction, default=None, help="--bold / --no-bold")
+    p_fmt.add_argument("--italic", action=argparse.BooleanOptionalAction, default=None, help="--italic / --no-italic")
     p_fmt.add_argument("--font-name")
     p_fmt.add_argument("--font-size", type=float)
     p_fmt.add_argument("--font-color", help="Hex #RRGGBB.")
@@ -296,6 +504,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fmt.add_argument("--align", choices=tuple(ALIGN_MAP.keys()))
     p_fmt.add_argument("--borders", action="store_true")
     p_fmt.add_argument("--autofit", action="store_true")
+    p_fmt.add_argument("--autofit-padding", type=float, default=0, help="Extra column width added after AutoFit.")
+    p_fmt.add_argument("--border-color", help="Hex #RRGGBB for --borders.")
+    p_fmt.add_argument("--row-height", type=float, default=0)
+    p_fmt.add_argument("--autofilter", action="store_true")
+    p_fmt.add_argument("--freeze-cell", help="Freeze panes above/left of this cell, e.g. A2.")
 
     p_sheet = sub.add_parser("add-sheet", help="Add or activate a worksheet.")
     p_sheet.add_argument("--name", required=True)
@@ -338,13 +551,18 @@ def main() -> int:
         "add-sheet": cmd_add_sheet,
         "save": cmd_save,
     }
+    mutating = args.command in MUTATING_COMMANDS
     with com_context():
         app, wb = get_excel_workbook(
             target=args.workbook,
             open_path=args.open_path,
             create_new=args.new,
+            strict=mutating or args.command == "save",
         )
+        backup = safe_backup("excel", wb) if mutating and not args.new else None
         result = handlers[args.command](app, wb, args)
+        if backup:
+            result["backup"] = backup
         print_json(result)
     return 0
 

@@ -17,6 +17,7 @@ from com_rot import (  # noqa: E402
     configure_utf8_stdio,
     get_ppt_presentation,
     print_json,
+    safe_backup,
 )
 
 
@@ -207,13 +208,18 @@ def main() -> int:
         "set-text": cmd_set_text,
         "save": cmd_save,
     }
+    mutating = args.command in {"add-slide", "set-text"}
     with com_context():
         app, pres = get_ppt_presentation(
             target=args.pres,
             open_path=args.open_path,
             create_new=args.new,
+            strict=mutating or args.command == "save",
         )
+        backup = safe_backup("powerpoint", pres) if mutating and not args.new else None
         result = handlers[args.command](app, pres, args)
+        if backup:
+            result["backup"] = backup
         print_json(result)
     return 0
 
