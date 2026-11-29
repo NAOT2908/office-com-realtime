@@ -59,6 +59,17 @@ def _json_safe(data: Any) -> Any:
     return json.loads(json.dumps(data, ensure_ascii=False, default=str))
 
 
+def _resolve_rows_json(rows_json: str, rows: list[list[Any]] | str | None) -> str:
+    """Accept either a JSON string of a 2D array (preferred) or a 2D list."""
+    if rows_json.strip():
+        return rows_json
+    if isinstance(rows, str) and rows.strip():
+        return rows
+    if isinstance(rows, list):
+        return json.dumps(rows, ensure_ascii=False)
+    raise ValueError("Provide rows_json (e.g. '[[\"A\",1],[\"B\",2]]') or rows.")
+
+
 @mcp.tool()
 def office_list() -> dict[str, Any]:
     """List currently open Excel, Word, and PowerPoint files via ROT/COM (Windows) or AppleScript (macOS)."""
@@ -126,7 +137,8 @@ def excel_read(
 
 @mcp.tool()
 def excel_write(
-    rows: list[list[Any]],
+    rows_json: str = "",
+    rows: list[list[Any]] | str | None = None,
     start: str = "A1",
     sheet: str = "",
     workbook: str = "",
@@ -135,14 +147,14 @@ def excel_write(
     fast: bool = False,
     select: bool = True,
 ) -> dict[str, Any]:
-    """Write a 2D array of rows starting at a cell (live on screen)."""
+    """Write a 2D array starting at a cell (pass rows_json as a JSON 2D array string e.g. '[[\"A\",1]]')."""
     args = argparse.Namespace(
         workbook=workbook or None,
         open_path=open_path or None,
         new=create_new,
         sheet=sheet or None,
         start=start,
-        json=json.dumps(rows, ensure_ascii=False),
+        json=_resolve_rows_json(rows_json, rows),
         json_file=None,
         fast=fast,
         no_select=not select,
@@ -427,13 +439,18 @@ def word_replace(
 
 
 @mcp.tool()
-def word_add_table(rows: list[list[Any]], header_fill: str = "", doc: str = "") -> dict[str, Any]:
-    """Insert a formatted table at the end of an open Word document."""
+def word_add_table(
+    rows_json: str = "",
+    rows: list[list[Any]] | str | None = None,
+    header_fill: str = "",
+    doc: str = "",
+) -> dict[str, Any]:
+    """Insert a formatted table at the end of a Word document (pass rows_json as a JSON 2D array string)."""
     args = argparse.Namespace(
         doc=doc or None,
         open_path=None,
         new=False,
-        json=json.dumps(rows, ensure_ascii=False),
+        json=_resolve_rows_json(rows_json, rows),
         json_file=None,
         header_fill=header_fill or None,
     )
