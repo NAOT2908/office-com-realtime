@@ -519,6 +519,67 @@ def word_add_table(
 
 
 @_tool
+def word_read_table(
+    table: int,
+    doc: str = "",
+    max_rows: int = 200,
+    max_cols: int = 50,
+) -> dict[str, Any]:
+    """Read all rows and cells from a 1-based table in an open Word document."""
+    args = argparse.Namespace(
+        doc=doc or None,
+        open_path=None,
+        new=False,
+        table=table,
+        max_rows=max_rows,
+        max_cols=max_cols,
+    )
+    if IS_MACOS:
+        raise RuntimeError("word_read_table is currently supported on Windows COM only.")
+    with com_context():
+        app, d = get_word_document(target=args.doc)
+        return _json_safe(word_tool.cmd_read_table(app, d, args))
+
+
+@_tool
+def word_write_table(
+    table: int,
+    cells_json: str = "",
+    rows_json: str = "",
+    rows: list[list[Any]] | str | None = None,
+    start_row: int = 1,
+    start_col: int = 1,
+    select: bool = True,
+    doc: str = "",
+) -> dict[str, Any]:
+    """Update cells realtime inside an existing 1-based table in an open Word document.
+
+    Pass either:
+    - cells_json: JSON list of {"row": r, "col": c, "text": "..."} or [r, c, "..."] (1-based) for sparse updates, OR
+    - rows_json / rows: 2D array written starting at (start_row, start_col).
+    """
+    resolved_cells = cells_json.strip() or None
+    resolved_rows = None if resolved_cells else _resolve_rows_json(rows_json, rows)
+    args = argparse.Namespace(
+        doc=doc or None,
+        open_path=None,
+        new=False,
+        table=table,
+        cells_json=resolved_cells,
+        json=resolved_rows,
+        json_file=None,
+        start_row=start_row,
+        start_col=start_col,
+        no_select=not select,
+    )
+    if IS_MACOS:
+        raise RuntimeError("word_write_table is currently supported on Windows COM only.")
+    with com_context():
+        app, d, backup = _open_for_write("word", args.doc)
+        return _with_backup(word_tool.cmd_write_table(app, d, args), backup)
+
+
+@_tool
 def word_save(doc: str = "", save_as: str = "") -> dict[str, Any]:
     """Save or SaveAs2 an open Word document."""
     args = argparse.Namespace(doc=doc or None, open_path=None, new=False, save_as=save_as or None)

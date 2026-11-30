@@ -181,6 +181,113 @@ def cmd_add_table(app: Any, doc: Any, args: argparse.Namespace) -> dict[str, Any
     }
 
 
+def cmd_read_table(app: Any, doc: Any, args: argparse.Namespace) -> dict[str, Any]:
+    table_count = com_retry(lambda: int(doc.Tables.Count))
+    if args.table < 1 or args.table > table_count:
+        raise ValueError(f"table must be between 1 and {table_count} (got {args.table}).")
+
+    tbl = doc.Tables(args.table)
+    n_rows = com_retry(lambda: int(tbl.Rows.Count))
+    n_cols = com_retry(lambda: int(tbl.Columns.Count))
+    max_rows = min(n_rows, args.max_rows)
+    max_cols = min(n_cols, args.max_cols)
+
+    rows: list[list[str]] = []
+    for r in range(1, max_rows + 1):
+        row_vals: list[str] = []
+        for c in range(1, max_cols + 1):
+            try:
+                val = _clean_word_text(com_retry(lambda r=r, c=c: str(tbl.Cell(r, c).Range.Text)))
+            except Exception:
+                val = ""
+            row_vals.append(val)
+        rows.append(row_vals)
+
+    return {
+        "document": com_retry(lambda: str(doc.Name)),
+        "table_index": args.table,
+        "rows_total": n_rows,
+        "cols_total": n_cols,
+        "rows": rows,
+    }
+
+
+def _parse_table_updates(
+    cells_json: str | None,
+    rows_json: str | None,
+    json_file: str | None,
+    start_row: int,
+    start_col: int,
+) -> list[tuple[int, int, str]]:
+    updates: list[tuple[int, int, str]] = []
+    if cells_json:
+        raw = json.loads(cells_json)
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("cells_json must be a non-empty JSON list of {row, col, text} or [row, col, text].")
+        for item in raw:
+            if isinstance(item, dict):
+                r = int(item["row"])
+                c = int(item["col"])
+                val = "" if item.get("text") is None else str(item.get("text"))
+            elif isinstance(item, list) and len(item) >= 3:
+                r = int(item[0])
+                c = int(item[1])
+                val = "" if item[2] is None else str(item[2])
+            else:
+                raise ValueError(f"Invalid cell update entry: {item!r}")
+            updates.append((r, c, val))
+        return updates
+
+    rows = _load_table_rows(rows_json, json_file)
+    for r_off, row in enumerate(rows):
+        for c_off, val in enumerate(row):
+            updates.append((start_row + r_off, start_col + c_off, "" if val is None else str(val)))
+    return updates
+
+
+def cmd_write_table(app: Any, doc: Any, args: argparse.Namespace) -> dict[str, Any]:
+    table_count = com_retry(lambda: int(doc.Tables.Count))
+    if args.table < 1 or args.table > table_count:
+        raise ValueError(f"table must be between 1 and {table_count} (got {args.table}).")
+
+    tbl = doc.Tables(args.table)
+    n_rows = com_retry(lambda: int(tbl.Rows.Count))
+    n_cols = com_retry(lambda: int(tbl.Columns.Count))
+
+    updates = _parse_table_updates(
+        cells_json=args.cells_json,
+        rows_json=args.json,
+        json_file=args.json_file,
+        start_row=args.start_row,
+        start_col=args.start_col,
+    )
+
+    previous: list[dict[str, Any]] = []
+    last_cell = None
+    for r, c, text in updates:
+        if r < 1 or r > n_rows or c < 1 or c > n_cols:
+            raise ValueError(f"Cell ({r}, {c}) out of bounds for table {args.table} ({n_rows}x{n_cols}).")
+        cell = com_retry(lambda r=r, c=c: tbl.Cell(r, c))
+        old_text = _clean_word_text(com_retry(lambda cell=cell: str(cell.Range.Text)))
+        previous.append({"row": r, "col": c, "previous": old_text, "text": text})
+        com_retry(lambda cell=cell, text=text: setattr(cell.Range, "Text", text))
+        last_cell = cell
+
+    if last_cell is not None and not getattr(args, "no_select", False):
+        try:
+            last_cell.Range.Select()
+        except Exception:
+            pass
+
+    return {
+        "status": "ok",
+        "document": com_retry(lambda: str(doc.Name)),
+        "table_index": args.table,
+        "updated": len(updates),
+        "cells": previous,
+    }
+
+
 def cmd_save(app: Any, doc: Any, args: argparse.Namespace) -> dict[str, Any]:
     if args.save_as:
         abs_path = os.path.abspath(args.save_as)
@@ -222,6 +329,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_tbl.add_argument("--json-file", help="Path to JSON file containing 2D array.")
     p_tbl.add_argument("--header-fill", help="Optional hex color #RRGGBB for header row.")
 
+    p_rtbl = sub.add_parser("read-table", help="Read rows and cells from an existing 1-based table.")
+    p_rtbl.add_argument("--table", type=int, required=True, help="1-based table index.")
+    p_rtbl.add_argument("--max-rows", type=int, default=200)
+    p_rtbl.add_argument("--max-cols", type=int, default=50)
+
+    p_wtbl = sub.add_parser("write-table", help="Update cells in an existing 1-based table realtime.")
+    p_wtbl.add_argument("--table", type=int, required=True, help="1-based table index.")
+    p_wtbl.add_argument("--cells-json", help="JSON list of {row, col, text} or [row, col, text] (1-based).")
+    p_wtbl.add_argument("--json", help="2D JSON array string to write starting at --start-row/--start-col.")
+    p_wtbl.add_argument("--json-file", help="Path to JSON file containing 2D array.")
+    p_wtbl.add_argument("--start-row", type=int, default=1)
+    p_wtbl.add_argument("--start-col", type=int, default=1)
+    p_wtbl.add_argument("--no-select", action="store_true")
+
     p_save = sub.add_parser("save", help="Save or SaveAs2 the document.")
     p_save.add_argument("--as", dest="save_as", help="Target path for SaveAs2.")
 
@@ -254,9 +375,11 @@ def main() -> int:
         "append": cmd_append,
         "replace": cmd_replace,
         "add-table": cmd_add_table,
+        "read-table": cmd_read_table,
+        "write-table": cmd_write_table,
         "save": cmd_save,
     }
-    mutating = args.command in {"append", "replace", "add-table"}
+    mutating = args.command in {"append", "replace", "add-table", "write-table"}
     with com_context():
         app, doc = get_word_document(
             target=args.doc,
