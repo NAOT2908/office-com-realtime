@@ -27,6 +27,14 @@ def _clean_word_text(text: str) -> str:
     return text.replace("\r\x07", "").replace("\x07", "").rstrip("\r\n")
 
 
+PT_PER_CM = 28.3464567
+
+
+def _validate_index(value: int, total: int, label: str) -> None:
+    if value < 1 or value > total:
+        raise ValueError(f"{label} must be between 1 and {total} (got {value}).")
+
+
 def _load_table_rows(json_str: str | None, json_file: str | None) -> list[list[Any]]:
     if json_file:
         with open(json_file, "r", encoding="utf-8") as fh:
@@ -288,6 +296,237 @@ def cmd_write_table(app: Any, doc: Any, args: argparse.Namespace) -> dict[str, A
     }
 
 
+def cmd_insert_image(app: Any, doc: Any, args: argparse.Namespace) -> dict[str, Any]:
+    abs_path = os.path.abspath(args.image_path)
+    if not os.path.isfile(abs_path):
+        raise FileNotFoundError(f"Image file not found: {abs_path}")
+
+    table_idx = getattr(args, "table", 0) or 0
+    para_idx = getattr(args, "paragraph", 0) or 0
+
+    if table_idx > 0:
+        table_count = com_retry(lambda: int(doc.Tables.Count))
+        _validate_index(table_idx, table_count, "table")
+        tbl = doc.Tables(table_idx)
+        n_rows = com_retry(lambda: int(tbl.Rows.Count))
+        n_cols = com_retry(lambda: int(tbl.Columns.Count))
+        _validate_index(args.row, n_rows, "row")
+        _validate_index(args.col, n_cols, "col")
+        cell = com_retry(lambda: tbl.Cell(args.row, args.col))
+        if getattr(args, "clear_cell", False):
+            com_retry(lambda: setattr(cell.Range, "Text", ""))
+        pos = com_retry(lambda: max(int(cell.Range.Start), int(cell.Range.End) - 1))
+        rng = doc.Range(pos, pos)
+        if not getattr(args, "clear_cell", False):
+            cell_txt = _clean_word_text(com_retry(lambda: str(cell.Range.Text)))
+            if cell_txt:
+                com_retry(lambda: rng.InsertAfter("\r"))
+                pos = com_retry(lambda: max(int(cell.Range.Start), int(cell.Range.End) - 1))
+                rng = doc.Range(pos, pos)
+    elif para_idx > 0:
+        para_count = com_retry(lambda: int(doc.Paragraphs.Count))
+        _validate_index(para_idx, para_count, "paragraph")
+        p = doc.Paragraphs(para_idx)
+        pos = com_retry(lambda: max(int(p.Range.Start), int(p.Range.End) - 1))
+        rng = doc.Range(pos, pos)
+    else:
+        pos = com_retry(lambda: max(0, int(doc.Content.End) - 1))
+        rng = doc.Range(pos, pos)
+
+    inline = com_retry(
+        lambda: doc.InlineShapes.AddPicture(
+            FileName=abs_path,
+            LinkToFile=False,
+            SaveWithDocument=True,
+            Range=rng,
+        )
+    )
+
+    width_cm = float(getattr(args, "width_cm", 0) or 0)
+    height_cm = float(getattr(args, "height_cm", 0) or 0)
+    if width_cm > 0 and height_cm > 0:
+        com_retry(lambda: setattr(inline, "LockAspectRatio", False))
+        com_retry(lambda: setattr(inline, "Width", width_cm * PT_PER_CM))
+        com_retry(lambda: setattr(inline, "Height", height_cm * PT_PER_CM))
+    elif width_cm > 0:
+        com_retry(lambda: setattr(inline, "LockAspectRatio", True))
+        com_retry(lambda: setattr(inline, "Width", width_cm * PT_PER_CM))
+    elif height_cm > 0:
+        com_retry(lambda: setattr(inline, "LockAspectRatio", True))
+        com_retry(lambda: setattr(inline, "Height", height_cm * PT_PER_CM))
+
+    caption = getattr(args, "caption", None)
+    if caption:
+        cap_pos = com_retry(lambda: int(inline.Range.End))
+        cap_rng = doc.Range(cap_pos, cap_pos)
+        com_retry(lambda: cap_rng.InsertAfter("\r" + caption))
+
+    try:
+        inline.Select()
+    except Exception:
+        pass
+
+    return {
+        "status": "ok",
+        "document": com_retry(lambda: str(doc.Name)),
+        "image": abs_path,
+        "width_pt": com_retry(lambda: float(inline.Width)),
+        "height_pt": com_retry(lambda: float(inline.Height)),
+        "inline_shapes": com_retry(lambda: int(doc.InlineShapes.Count)),
+    }
+
+
+def cmd_insert_paragraph(app: Any, doc: Any, args: argparse.Namespace) -> dict[str, Any]:
+    para_count = com_retry(lambda: int(doc.Paragraphs.Count))
+    before_p = getattr(args, "before_paragraph", 0) or 0
+    after_p = getattr(args, "after_paragraph", 0) or 0
+
+    if before_p > 0:
+        _validate_index(before_p, para_count, "before_paragraph")
+        pos = com_retry(lambda: int(doc.Paragraphs(before_p).Range.Start))
+        rng = doc.Range(pos, pos)
+        com_retry(lambda: rng.InsertBefore(args.text + "\r"))
+        target_para = doc.Paragraphs(before_p)
+    elif after_p > 0:
+        _validate_index(after_p, para_count, "after_paragraph")
+        pos = com_retry(lambda: int(doc.Paragraphs(after_p).Range.End))
+        rng = doc.Range(pos, pos)
+        com_retry(lambda: rng.InsertBefore(args.text + "\r"))
+        target_para = doc.Paragraphs(after_p + 1)
+    else:
+        return cmd_append(app, doc, args)
+
+    if getattr(args, "style", None):
+        try:
+            com_retry(lambda: setattr(target_para, "Style", args.style))
+        except Exception:
+            com_retry(lambda: setattr(target_para.Range, "Style", args.style))
+
+    try:
+        target_para.Range.Select()
+    except Exception:
+        pass
+
+    return {
+        "status": "ok",
+        "document": com_retry(lambda: str(doc.Name)),
+        "paragraphs": com_retry(lambda: int(doc.Paragraphs.Count)),
+    }
+
+
+def cmd_set_paragraph(app: Any, doc: Any, args: argparse.Namespace) -> dict[str, Any]:
+    para_count = com_retry(lambda: int(doc.Paragraphs.Count))
+    _validate_index(args.paragraph, para_count, "paragraph")
+    para = doc.Paragraphs(args.paragraph)
+    previous = _clean_word_text(com_retry(lambda: str(para.Range.Text)))
+
+    if getattr(args, "delete", False):
+        com_retry(lambda: para.Range.Delete())
+    else:
+        start = com_retry(lambda: int(para.Range.Start))
+        end = com_retry(lambda: max(start, int(para.Range.End) - 1))
+        rng = doc.Range(start, end)
+        com_retry(lambda: setattr(rng, "Text", args.text or ""))
+        if getattr(args, "style", None):
+            try:
+                com_retry(lambda: setattr(para, "Style", args.style))
+            except Exception:
+                com_retry(lambda: setattr(para.Range, "Style", args.style))
+        try:
+            para.Range.Select()
+        except Exception:
+            pass
+
+    return {
+        "status": "ok",
+        "document": com_retry(lambda: str(doc.Name)),
+        "paragraph": args.paragraph,
+        "previous": previous,
+        "deleted": bool(getattr(args, "delete", False)),
+    }
+
+
+def cmd_insert_page_break(app: Any, doc: Any, args: argparse.Namespace) -> dict[str, Any]:
+    para_idx = getattr(args, "paragraph", 0) or 0
+    if para_idx > 0:
+        para_count = com_retry(lambda: int(doc.Paragraphs.Count))
+        _validate_index(para_idx, para_count, "paragraph")
+        pos = com_retry(lambda: int(doc.Paragraphs(para_idx).Range.End))
+    else:
+        pos = com_retry(lambda: max(0, int(doc.Content.End) - 1))
+    rng = doc.Range(pos, pos)
+    com_retry(lambda: rng.InsertBreak(7))  # wdPageBreak = 7
+    return {
+        "status": "ok",
+        "document": com_retry(lambda: str(doc.Name)),
+        "paragraphs": com_retry(lambda: int(doc.Paragraphs.Count)),
+    }
+
+
+def cmd_table_insert_row(app: Any, doc: Any, args: argparse.Namespace) -> dict[str, Any]:
+    table_count = com_retry(lambda: int(doc.Tables.Count))
+    _validate_index(args.table, table_count, "table")
+    tbl = doc.Tables(args.table)
+    n_rows = com_retry(lambda: int(tbl.Rows.Count))
+    n_cols = com_retry(lambda: int(tbl.Columns.Count))
+
+    before_row = getattr(args, "before_row", 0) or 0
+    if before_row > 0:
+        _validate_index(before_row, n_rows, "before_row")
+        com_retry(lambda: tbl.Rows.Add(tbl.Rows(before_row)))
+        row_idx = before_row
+    else:
+        com_retry(lambda: tbl.Rows.Add())
+        row_idx = n_rows + 1
+
+    if getattr(args, "values_json", None):
+        vals = json.loads(args.values_json)
+        if not isinstance(vals, list):
+            raise ValueError("values_json must be a JSON array of cell strings.")
+        for c_idx, val in enumerate(vals[:n_cols], start=1):
+            cell = com_retry(lambda c_idx=c_idx: tbl.Cell(row_idx, c_idx))
+            com_retry(lambda cell=cell, val=val: setattr(cell.Range, "Text", "" if val is None else str(val)))
+
+    try:
+        tbl.Rows(row_idx).Select()
+    except Exception:
+        pass
+
+    return {
+        "status": "ok",
+        "document": com_retry(lambda: str(doc.Name)),
+        "table_index": args.table,
+        "row_index": row_idx,
+        "rows_total": com_retry(lambda: int(tbl.Rows.Count)),
+    }
+
+
+def cmd_table_delete_row(app: Any, doc: Any, args: argparse.Namespace) -> dict[str, Any]:
+    table_count = com_retry(lambda: int(doc.Tables.Count))
+    _validate_index(args.table, table_count, "table")
+    tbl = doc.Tables(args.table)
+    n_rows = com_retry(lambda: int(tbl.Rows.Count))
+    n_cols = com_retry(lambda: int(tbl.Columns.Count))
+    _validate_index(args.row, n_rows, "row")
+
+    previous: list[str] = []
+    for c_idx in range(1, n_cols + 1):
+        try:
+            previous.append(_clean_word_text(com_retry(lambda c_idx=c_idx: str(tbl.Cell(args.row, c_idx).Range.Text))))
+        except Exception:
+            previous.append("")
+
+    com_retry(lambda: tbl.Rows(args.row).Delete())
+    return {
+        "status": "ok",
+        "document": com_retry(lambda: str(doc.Name)),
+        "table_index": args.table,
+        "deleted_row": args.row,
+        "previous": previous,
+        "rows_total": com_retry(lambda: int(tbl.Rows.Count)),
+    }
+
+
 def cmd_save(app: Any, doc: Any, args: argparse.Namespace) -> dict[str, Any]:
     if args.save_as:
         abs_path = os.path.abspath(args.save_as)
@@ -343,6 +582,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_wtbl.add_argument("--start-col", type=int, default=1)
     p_wtbl.add_argument("--no-select", action="store_true")
 
+    p_img = sub.add_parser("insert-image", help="Insert an image into a Word document or table cell realtime.")
+    p_img.add_argument("--image-path", required=True)
+    p_img.add_argument("--table", type=int, default=0)
+    p_img.add_argument("--row", type=int, default=1)
+    p_img.add_argument("--col", type=int, default=1)
+    p_img.add_argument("--paragraph", type=int, default=0)
+    p_img.add_argument("--width-cm", type=float, default=0.0)
+    p_img.add_argument("--height-cm", type=float, default=0.0)
+    p_img.add_argument("--caption")
+    p_img.add_argument("--clear-cell", action="store_true")
+
+    p_ip = sub.add_parser("insert-paragraph", help="Insert a paragraph before/after an existing paragraph.")
+    p_ip.add_argument("--text", required=True)
+    p_ip.add_argument("--style")
+    p_ip.add_argument("--before-paragraph", type=int, default=0)
+    p_ip.add_argument("--after-paragraph", type=int, default=0)
+
+    p_sp = sub.add_parser("set-paragraph", help="Update or delete an existing 1-based paragraph.")
+    p_sp.add_argument("--paragraph", type=int, required=True)
+    p_sp.add_argument("--text", default="")
+    p_sp.add_argument("--style")
+    p_sp.add_argument("--delete", action="store_true")
+
+    p_pb = sub.add_parser("insert-page-break", help="Insert a page break.")
+    p_pb.add_argument("--paragraph", type=int, default=0)
+
+    p_tir = sub.add_parser("table-insert-row", help="Insert a row into an existing 1-based table.")
+    p_tir.add_argument("--table", type=int, required=True)
+    p_tir.add_argument("--before-row", type=int, default=0)
+    p_tir.add_argument("--values-json")
+
+    p_tdr = sub.add_parser("table-delete-row", help="Delete a row from an existing 1-based table.")
+    p_tdr.add_argument("--table", type=int, required=True)
+    p_tdr.add_argument("--row", type=int, required=True)
+
     p_save = sub.add_parser("save", help="Save or SaveAs2 the document.")
     p_save.add_argument("--as", dest="save_as", help="Target path for SaveAs2.")
 
@@ -377,9 +651,27 @@ def main() -> int:
         "add-table": cmd_add_table,
         "read-table": cmd_read_table,
         "write-table": cmd_write_table,
+        "insert-image": cmd_insert_image,
+        "insert-paragraph": cmd_insert_paragraph,
+        "set-paragraph": cmd_set_paragraph,
+        "insert-page-break": cmd_insert_page_break,
+        "table-insert-row": cmd_table_insert_row,
+        "table-delete-row": cmd_table_delete_row,
         "save": cmd_save,
     }
-    mutating = args.command in {"append", "replace", "add-table", "write-table"}
+    mutating = {
+        "append",
+        "replace",
+        "add-table",
+        "write-table",
+        "insert-image",
+        "insert-paragraph",
+        "set-paragraph",
+        "insert-page-break",
+        "table-insert-row",
+        "table-delete-row",
+    }
+    mutating = args.command in mutating
     with com_context():
         app, doc = get_word_document(
             target=args.doc,

@@ -112,6 +112,20 @@ def _with_backup(res: dict[str, Any], backup: dict[str, Any] | None) -> Any:
     return _json_safe(res)
 
 
+def _run_win_write(
+    app_key: str,
+    target: str | None,
+    cmd_fn: Callable[..., dict[str, Any]],
+    args: argparse.Namespace,
+    tool_name: str,
+) -> Any:
+    if IS_MACOS:
+        raise RuntimeError(f"{tool_name} is currently supported on Windows COM only.")
+    with com_context():
+        app, doc, backup = _open_for_write(app_key, target)
+        return _with_backup(cmd_fn(app, doc, args), backup)
+
+
 @_tool
 def office_list() -> dict[str, Any]:
     """List currently open Excel, Word, and PowerPoint files via ROT/COM (Windows) or AppleScript (macOS)."""
@@ -403,6 +417,85 @@ def excel_add_chart(
 
 
 @_tool
+def excel_insert_image(
+    image_path: str,
+    cell: str = "A1",
+    sheet: str = "",
+    workbook: str = "",
+    width_cm: float = 0.0,
+    height_cm: float = 0.0,
+) -> dict[str, Any]:
+    """Insert an image realtime into an open Excel worksheet anchored at a cell."""
+    args = argparse.Namespace(
+        workbook=workbook or None,
+        open_path=None,
+        new=False,
+        sheet=sheet or None,
+        image_path=image_path,
+        cell=cell or "A1",
+        width_cm=width_cm,
+        height_cm=height_cm,
+    )
+    return _run_win_write("excel", args.workbook, excel_tool.cmd_insert_image, args, "excel_insert_image")
+
+
+@_tool
+def excel_insert_rows(row: int, count: int = 1, sheet: str = "", workbook: str = "") -> dict[str, Any]:
+    """Insert blank rows realtime at a 1-based row index in an open Excel worksheet."""
+    args = argparse.Namespace(workbook=workbook or None, open_path=None, new=False, sheet=sheet or None, row=row, count=count)
+    return _run_win_write("excel", args.workbook, excel_tool.cmd_insert_rows, args, "excel_insert_rows")
+
+
+@_tool
+def excel_delete_rows(row: int, count: int = 1, sheet: str = "", workbook: str = "") -> dict[str, Any]:
+    """Delete rows realtime starting at a 1-based row index in an open Excel worksheet."""
+    args = argparse.Namespace(workbook=workbook or None, open_path=None, new=False, sheet=sheet or None, row=row, count=count)
+    return _run_win_write("excel", args.workbook, excel_tool.cmd_delete_rows, args, "excel_delete_rows")
+
+
+@_tool
+def excel_insert_columns(col: str, count: int = 1, sheet: str = "", workbook: str = "") -> dict[str, Any]:
+    """Insert blank columns realtime at a column letter (e.g. 'C') or 1-based index."""
+    args = argparse.Namespace(workbook=workbook or None, open_path=None, new=False, sheet=sheet or None, col=col, count=count)
+    return _run_win_write("excel", args.workbook, excel_tool.cmd_insert_columns, args, "excel_insert_columns")
+
+
+@_tool
+def excel_delete_columns(col: str, count: int = 1, sheet: str = "", workbook: str = "") -> dict[str, Any]:
+    """Delete columns realtime starting at a column letter (e.g. 'C') or 1-based index."""
+    args = argparse.Namespace(workbook=workbook or None, open_path=None, new=False, sheet=sheet or None, col=col, count=count)
+    return _run_win_write("excel", args.workbook, excel_tool.cmd_delete_columns, args, "excel_delete_columns")
+
+
+@_tool
+def excel_add_comment(cell: str, text: str, sheet: str = "", workbook: str = "") -> dict[str, Any]:
+    """Add or replace a cell note/comment realtime in an open Excel worksheet."""
+    args = argparse.Namespace(workbook=workbook or None, open_path=None, new=False, sheet=sheet or None, cell=cell, text=text)
+    return _run_win_write("excel", args.workbook, excel_tool.cmd_add_comment, args, "excel_add_comment")
+
+
+@_tool
+def excel_add_hyperlink(
+    cell: str,
+    url: str,
+    display_text: str = "",
+    sheet: str = "",
+    workbook: str = "",
+) -> dict[str, Any]:
+    """Add a hyperlink realtime to a cell in an open Excel worksheet."""
+    args = argparse.Namespace(
+        workbook=workbook or None,
+        open_path=None,
+        new=False,
+        sheet=sheet or None,
+        cell=cell,
+        url=url,
+        display_text=display_text or None,
+    )
+    return _run_win_write("excel", args.workbook, excel_tool.cmd_add_hyperlink, args, "excel_add_hyperlink")
+
+
+@_tool
 def excel_save(workbook: str = "", save_as: str = "") -> dict[str, Any]:
     """Save or SaveAs an open Excel workbook."""
     args = argparse.Namespace(workbook=workbook or None, open_path=None, new=False, save_as=save_as or None)
@@ -580,6 +673,112 @@ def word_write_table(
 
 
 @_tool
+def word_insert_image(
+    image_path: str,
+    table: int = 0,
+    row: int = 1,
+    col: int = 1,
+    paragraph: int = 0,
+    width_cm: float = 0.0,
+    height_cm: float = 0.0,
+    caption: str = "",
+    clear_cell: bool = False,
+    doc: str = "",
+) -> dict[str, Any]:
+    """Insert an image realtime into an open Word document, at a 1-based table cell, or at a paragraph."""
+    args = argparse.Namespace(
+        doc=doc or None,
+        open_path=None,
+        new=False,
+        image_path=image_path,
+        table=table,
+        row=row,
+        col=col,
+        paragraph=paragraph,
+        width_cm=width_cm,
+        height_cm=height_cm,
+        caption=caption or None,
+        clear_cell=clear_cell,
+    )
+    return _run_win_write("word", args.doc, word_tool.cmd_insert_image, args, "word_insert_image")
+
+
+@_tool
+def word_insert_paragraph(
+    text: str,
+    style: str = "",
+    before_paragraph: int = 0,
+    after_paragraph: int = 0,
+    doc: str = "",
+) -> dict[str, Any]:
+    """Insert a paragraph realtime before or after a 1-based paragraph (or at end if both 0)."""
+    args = argparse.Namespace(
+        doc=doc or None,
+        open_path=None,
+        new=False,
+        text=text,
+        style=style or None,
+        before_paragraph=before_paragraph,
+        after_paragraph=after_paragraph,
+    )
+    return _run_win_write("word", args.doc, word_tool.cmd_insert_paragraph, args, "word_insert_paragraph")
+
+
+@_tool
+def word_set_paragraph(
+    paragraph: int,
+    text: str = "",
+    style: str = "",
+    delete: bool = False,
+    doc: str = "",
+) -> dict[str, Any]:
+    """Update text/style or delete an existing 1-based paragraph realtime in an open Word document."""
+    args = argparse.Namespace(
+        doc=doc or None,
+        open_path=None,
+        new=False,
+        paragraph=paragraph,
+        text=text,
+        style=style or None,
+        delete=delete,
+    )
+    return _run_win_write("word", args.doc, word_tool.cmd_set_paragraph, args, "word_set_paragraph")
+
+
+@_tool
+def word_insert_page_break(paragraph: int = 0, doc: str = "") -> dict[str, Any]:
+    """Insert a page break realtime after a 1-based paragraph (or at end of document if 0)."""
+    args = argparse.Namespace(doc=doc or None, open_path=None, new=False, paragraph=paragraph)
+    return _run_win_write("word", args.doc, word_tool.cmd_insert_page_break, args, "word_insert_page_break")
+
+
+@_tool
+def word_table_insert_row(
+    table: int,
+    before_row: int = 0,
+    values_json: str = "",
+    doc: str = "",
+) -> dict[str, Any]:
+    """Insert a new row realtime into a 1-based Word table (appends at end if before_row=0)."""
+    args = argparse.Namespace(
+        doc=doc or None,
+        open_path=None,
+        new=False,
+        table=table,
+        before_row=before_row,
+        values_json=values_json.strip() or None,
+    )
+    return _run_win_write("word", args.doc, word_tool.cmd_table_insert_row, args, "word_table_insert_row")
+
+
+@_tool
+def word_table_delete_row(table: int, row: int, doc: str = "") -> dict[str, Any]:
+    """Delete a 1-based row realtime from an existing Word table."""
+    args = argparse.Namespace(doc=doc or None, open_path=None, new=False, table=table, row=row)
+    return _run_win_write("word", args.doc, word_tool.cmd_table_delete_row, args, "word_table_delete_row")
+
+
+@_tool
 def word_save(doc: str = "", save_as: str = "") -> dict[str, Any]:
     """Save or SaveAs2 an open Word document."""
     args = argparse.Namespace(doc=doc or None, open_path=None, new=False, save_as=save_as or None)
@@ -658,6 +857,133 @@ def ppt_set_text(slide: int, shape: int, text: str, pres: str = "") -> dict[str,
     with com_context():
         app, p, backup = _open_for_write("powerpoint", args.pres)
         return _with_backup(ppt_tool.cmd_set_text(app, p, args), backup)
+
+
+@_tool
+def ppt_insert_image(
+    slide: int,
+    image_path: str,
+    left: float = 60.0,
+    top: float = 110.0,
+    width: float = 0.0,
+    height: float = 0.0,
+    pres: str = "",
+) -> dict[str, Any]:
+    """Insert an image realtime onto a 1-based slide in an open PowerPoint presentation."""
+    args = argparse.Namespace(
+        pres=pres or None,
+        open_path=None,
+        new=False,
+        slide=slide,
+        image_path=image_path,
+        left=left,
+        top=top,
+        width=width,
+        height=height,
+    )
+    return _run_win_write("powerpoint", args.pres, ppt_tool.cmd_insert_image, args, "ppt_insert_image")
+
+
+@_tool
+def ppt_insert_textbox(
+    slide: int,
+    text: str,
+    left: float = 60.0,
+    top: float = 110.0,
+    width: float = 600.0,
+    height: float = 120.0,
+    font_size: float = 0.0,
+    bold: bool | None = None,
+    font_color: str = "",
+    pres: str = "",
+) -> dict[str, Any]:
+    """Insert a formatted text box realtime onto a 1-based slide in PowerPoint."""
+    args = argparse.Namespace(
+        pres=pres or None,
+        open_path=None,
+        new=False,
+        slide=slide,
+        text=text,
+        left=left,
+        top=top,
+        width=width,
+        height=height,
+        font_size=font_size if font_size > 0 else None,
+        bold=bold,
+        font_color=font_color or None,
+    )
+    return _run_win_write("powerpoint", args.pres, ppt_tool.cmd_insert_textbox, args, "ppt_insert_textbox")
+
+
+@_tool
+def ppt_insert_table(
+    slide: int,
+    rows_json: str = "",
+    rows: list[list[Any]] | str | None = None,
+    left: float = 60.0,
+    top: float = 120.0,
+    width: float = 840.0,
+    height: float = 300.0,
+    header_fill: str = "",
+    pres: str = "",
+) -> dict[str, Any]:
+    """Insert a formatted table realtime onto a 1-based slide in PowerPoint."""
+    args = argparse.Namespace(
+        pres=pres or None,
+        open_path=None,
+        new=False,
+        slide=slide,
+        json=_resolve_rows_json(rows_json, rows),
+        json_file=None,
+        left=left,
+        top=top,
+        width=width,
+        height=height,
+        header_fill=header_fill or None,
+    )
+    return _run_win_write("powerpoint", args.pres, ppt_tool.cmd_insert_table, args, "ppt_insert_table")
+
+
+@_tool
+def ppt_insert_shape(
+    slide: int,
+    shape_type: str = "rectangle",
+    left: float = 60.0,
+    top: float = 120.0,
+    width: float = 200.0,
+    height: float = 100.0,
+    text: str = "",
+    fill_color: str = "",
+    font_color: str = "",
+    font_size: float = 0.0,
+    bold: bool | None = None,
+    pres: str = "",
+) -> dict[str, Any]:
+    """Insert an AutoShape realtime onto a 1-based slide (rectangle, rounded_rectangle, oval, diamond, triangle, arrow_*, callout)."""
+    args = argparse.Namespace(
+        pres=pres or None,
+        open_path=None,
+        new=False,
+        slide=slide,
+        shape_type=shape_type,
+        left=left,
+        top=top,
+        width=width,
+        height=height,
+        text=text,
+        fill_color=fill_color or None,
+        font_color=font_color or None,
+        font_size=font_size if font_size > 0 else None,
+        bold=bold,
+    )
+    return _run_win_write("powerpoint", args.pres, ppt_tool.cmd_insert_shape, args, "ppt_insert_shape")
+
+
+@_tool
+def ppt_delete_slide(slide: int, pres: str = "") -> dict[str, Any]:
+    """Delete a 1-based slide realtime from an open PowerPoint presentation."""
+    args = argparse.Namespace(pres=pres or None, open_path=None, new=False, slide=slide)
+    return _run_win_write("powerpoint", args.pres, ppt_tool.cmd_delete_slide, args, "ppt_delete_slide")
 
 
 @_tool

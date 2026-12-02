@@ -19,7 +19,7 @@ errors:
 
 ## Transport Priority: Prefer MCP Tools First
 
-If the `office-com-realtime` **MCP server tools** (`office_list`, `office_backup`, `excel_inspect`, `excel_read`, `excel_write`, `excel_formula`, `excel_format`, `excel_add_sheet`, `excel_add_chart`, `excel_save`, `word_*`, `ppt_*`) are available in your toolset, **always use them first** instead of shelling out via `run_command`.
+If the `office-com-realtime` **MCP server tools** (`office_list`, `office_backup`, `excel_*`, `word_*`, `ppt_*`) are available in your toolset, **always use them first** instead of shelling out via `run_command`.
 
 Why: On Windows, `run_command` may execute inside an isolated Windows Desktop (`WinSta0\exebox-*`) where ROT/COM cannot see the user's interactive Office windows on `WinSta0\Default`. The MCP server is spawned directly by the Antigravity Language Server on the user's desktop, giving true live realtime access.
 
@@ -64,7 +64,9 @@ python3 "$HOME/.gemini/config/skills/office-com-realtime/scripts/com_rot.py" lis
    - MCP: `excel_inspect`, `word_inspect`, `ppt_inspect`
    - CLI fallback: `excel_tool.py inspect`, `word_tool.py inspect`, `ppt_tool.py inspect`
 3. **Edit realtime**:
-   - Use MCP tools (`excel_write`, `excel_formula`, `excel_format`, `excel_add_chart`, `word_append`, `word_add_table`, `ppt_add_slide`, etc.) or the matching CLI subcommands.
+   - **Excel**: `excel_write`, `excel_formula`, `excel_format`, `excel_add_sheet`, `excel_add_chart`, `excel_insert_image`, `excel_insert_rows`, `excel_delete_rows`, `excel_insert_columns`, `excel_delete_columns`, `excel_add_comment`, `excel_add_hyperlink`, `excel_save`.
+   - **Word**: `word_append`, `word_replace`, `word_add_table`, `word_read_table`, `word_write_table`, `word_insert_image`, `word_insert_paragraph`, `word_set_paragraph`, `word_insert_page_break`, `word_table_insert_row`, `word_table_delete_row`, `word_save`.
+   - **PowerPoint**: `ppt_add_slide`, `ppt_set_text`, `ppt_insert_image`, `ppt_insert_textbox`, `ppt_insert_table`, `ppt_insert_shape`, `ppt_delete_slide`, `ppt_save`.
    - For advanced Windows-only features (PivotTables, Conditional Formatting, VBA), import `com_rot` (`sys.path.insert(0, os.path.expandvars(r"%USERPROFILE%\.gemini\config\skills\office-com-realtime\scripts"))`).
 4. **Verify**: Read back calculated Excel values, Word text, or PowerPoint slide shapes after editing to confirm formulas and layout succeeded.
 
@@ -72,6 +74,7 @@ python3 "$HOME/.gemini/config/skills/office-com-realtime/scripts/com_rot.py" lis
 
 COM edits clear Office's Undo history, so these rules protect the user's open files:
 
+* **Never create new or duplicate Office files without explicit user approval.** When a target file is already open in Excel, Word, or PowerPoint, always edit it in-place via the `office-com-realtime` MCP tools. Never silently fall back to writing a new/versioned copy (such as `_v2.docx`, `_final.docx`) via `python-docx`/`openpyxl` when hit by a file lock. If an operation is not yet supported by the MCP tools (e.g., inserting images into an open Word document), report the gap and ask the user before creating any new file.
 * **Always name the target file on writes.** Pass `workbook` / `doc` / `pres` using the exact name from `office_list()` (e.g. `"Sales_2026.xlsx"`). Write tools refuse to guess when more than one document is open, and refuse a vague name that matches several files. If you get `AmbiguousTargetError`, re-run `office_list()` and retry with the exact name; never fall back to "whatever is active".
 * **Backups are automatic.** Before the first edit of a document (then at most every 10 minutes), the server saves a copy to `~/.office-com-realtime/backups/` and returns it as `backup` in the result. Call `office_backup(app, target)` yourself before large or risky changes (bulk replace, rewriting a sheet, deleting content). If `backup.status` is `failed`, tell the user before making large edits. Word backups of unsaved documents contain the body only, without headers/footers.
 * **Keep codes and IDs as text.** `excel_write` converts `"001"`, `"1/2"` and 16+ digit numbers unless told otherwise. For code/ID/barcode/phone/tax-number columns (e.g. Odoo `default_code`, `barcode`, `ref`), pass `text_columns="A,D"` (sheet column letters) or `as_text=true`. If the result contains `warnings`, fix the write instead of ignoring them.

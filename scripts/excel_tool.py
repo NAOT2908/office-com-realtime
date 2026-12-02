@@ -33,7 +33,21 @@ ALIGN_MAP = {
 BORDER_EDGES = (7, 8, 9, 10, 11, 12)  # Left, Top, Bottom, Right, InsideV, InsideH
 
 # Commands that change the workbook: they require an unambiguous target and take a backup first.
-MUTATING_COMMANDS = {"write", "formula", "format", "add-sheet"}
+MUTATING_COMMANDS = {
+    "write",
+    "formula",
+    "format",
+    "add-sheet",
+    "insert-image",
+    "insert-rows",
+    "delete-rows",
+    "insert-columns",
+    "delete-columns",
+    "add-comment",
+    "add-hyperlink",
+}
+
+PT_PER_CM = 28.3464567
 
 # excel_write returns the overwritten cells (as formulas) when the range is at most this big.
 PREVIOUS_VALUES_CELL_LIMIT = 2000
@@ -64,6 +78,16 @@ def _col_letter(idx: int) -> str:
         idx, rem = divmod(idx - 1, 26)
         out = chr(65 + rem) + out
     return out
+
+
+def _parse_col_spec(col_spec: str) -> int:
+    s = col_spec.strip()
+    if s.isdigit():
+        idx = int(s)
+        if idx < 1:
+            raise ValueError(f"Column index must be >= 1 (got {idx}).")
+        return idx
+    return _col_index(s)
 
 
 def _parse_text_columns(spec: str | None) -> set[int]:
@@ -448,6 +472,139 @@ def cmd_add_sheet(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]
     }
 
 
+def cmd_insert_image(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
+    abs_path = os.path.abspath(args.image_path)
+    if not os.path.isfile(abs_path):
+        raise FileNotFoundError(f"Image file not found: {abs_path}")
+
+    ws = _resolve_sheet(wb, args.sheet)
+    cell_addr = args.cell or "A1"
+    rng = com_retry(lambda: ws.Range(cell_addr))
+    left = com_retry(lambda: float(rng.Left))
+    top = com_retry(lambda: float(rng.Top))
+
+    width_cm = float(getattr(args, "width_cm", 0) or 0)
+    height_cm = float(getattr(args, "height_cm", 0) or 0)
+
+    sh = com_retry(lambda: ws.Shapes.AddPicture(abs_path, False, True, left, top, -1, -1))
+    if width_cm > 0 and height_cm > 0:
+        com_retry(lambda: setattr(sh, "LockAspectRatio", False))
+        com_retry(lambda: setattr(sh, "Width", width_cm * PT_PER_CM))
+        com_retry(lambda: setattr(sh, "Height", height_cm * PT_PER_CM))
+    elif width_cm > 0:
+        com_retry(lambda: setattr(sh, "LockAspectRatio", True))
+        com_retry(lambda: setattr(sh, "Width", width_cm * PT_PER_CM))
+    elif height_cm > 0:
+        com_retry(lambda: setattr(sh, "LockAspectRatio", True))
+        com_retry(lambda: setattr(sh, "Height", height_cm * PT_PER_CM))
+
+    return {
+        "status": "ok",
+        "workbook": com_retry(lambda: str(wb.Name)),
+        "sheet": com_retry(lambda: str(ws.Name)),
+        "shape": com_retry(lambda: str(sh.Name)),
+        "cell": cell_addr,
+        "width_pt": com_retry(lambda: float(sh.Width)),
+        "height_pt": com_retry(lambda: float(sh.Height)),
+    }
+
+
+def cmd_insert_rows(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
+    if args.row < 1 or args.count < 1:
+        raise ValueError("row and count must both be >= 1.")
+    ws = _resolve_sheet(wb, args.sheet)
+    end_row = args.row + args.count - 1
+    com_retry(lambda: ws.Rows(f"{args.row}:{end_row}").Insert(Shift=-4121))  # xlDown
+    return {
+        "status": "ok",
+        "workbook": com_retry(lambda: str(wb.Name)),
+        "sheet": com_retry(lambda: str(ws.Name)),
+        "inserted_at": args.row,
+        "count": args.count,
+    }
+
+
+def cmd_delete_rows(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
+    if args.row < 1 or args.count < 1:
+        raise ValueError("row and count must both be >= 1.")
+    ws = _resolve_sheet(wb, args.sheet)
+    end_row = args.row + args.count - 1
+    com_retry(lambda: ws.Rows(f"{args.row}:{end_row}").Delete(Shift=-4162))  # xlUp
+    return {
+        "status": "ok",
+        "workbook": com_retry(lambda: str(wb.Name)),
+        "sheet": com_retry(lambda: str(ws.Name)),
+        "deleted_from": args.row,
+        "count": args.count,
+    }
+
+
+def cmd_insert_columns(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
+    if args.count < 1:
+        raise ValueError("count must be >= 1.")
+    c1 = _parse_col_spec(args.col)
+    c2 = c1 + args.count - 1
+    l1, l2 = _col_letter(c1), _col_letter(c2)
+    ws = _resolve_sheet(wb, args.sheet)
+    com_retry(lambda: ws.Columns(f"{l1}:{l2}").Insert(Shift=-4161))  # xlToRight
+    return {
+        "status": "ok",
+        "workbook": com_retry(lambda: str(wb.Name)),
+        "sheet": com_retry(lambda: str(ws.Name)),
+        "inserted_at": l1,
+        "count": args.count,
+    }
+
+
+def cmd_delete_columns(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
+    if args.count < 1:
+        raise ValueError("count must be >= 1.")
+    c1 = _parse_col_spec(args.col)
+    c2 = c1 + args.count - 1
+    l1, l2 = _col_letter(c1), _col_letter(c2)
+    ws = _resolve_sheet(wb, args.sheet)
+    com_retry(lambda: ws.Columns(f"{l1}:{l2}").Delete(Shift=-4159))  # xlToLeft
+    return {
+        "status": "ok",
+        "workbook": com_retry(lambda: str(wb.Name)),
+        "sheet": com_retry(lambda: str(ws.Name)),
+        "deleted_from": l1,
+        "count": args.count,
+    }
+
+
+def cmd_add_comment(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
+    ws = _resolve_sheet(wb, args.sheet)
+    rng = com_retry(lambda: ws.Range(args.cell))
+    try:
+        com_retry(lambda: rng.ClearComments())
+    except Exception:
+        pass
+    com_retry(lambda: rng.AddComment(args.text))
+    return {
+        "status": "ok",
+        "workbook": com_retry(lambda: str(wb.Name)),
+        "sheet": com_retry(lambda: str(ws.Name)),
+        "cell": args.cell,
+        "text": args.text,
+    }
+
+
+def cmd_add_hyperlink(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
+    ws = _resolve_sheet(wb, args.sheet)
+    rng = com_retry(lambda: ws.Range(args.cell))
+    display = args.display_text or args.url
+    com_retry(lambda: ws.Hyperlinks.Add(Anchor=rng, Address=args.url, TextToDisplay=display))
+    return {
+        "status": "ok",
+        "workbook": com_retry(lambda: str(wb.Name)),
+        "sheet": com_retry(lambda: str(ws.Name)),
+        "cell": args.cell,
+        "url": args.url,
+        "display_text": display,
+    }
+
+
 def cmd_save(app: Any, wb: Any, args: argparse.Namespace) -> dict[str, Any]:
     if args.save_as:
         abs_path = os.path.abspath(args.save_as)
@@ -515,6 +672,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_sheet.add_argument("--activate", action="store_true")
     p_sheet.add_argument("--if-exists", action="store_true", help="Reuse existing sheet instead of raising an error.")
 
+    p_eimg = sub.add_parser("insert-image", help="Insert an image anchored at a cell.")
+    p_eimg.add_argument("--image-path", required=True)
+    p_eimg.add_argument("--cell", default="A1")
+    p_eimg.add_argument("--width-cm", type=float, default=0.0)
+    p_eimg.add_argument("--height-cm", type=float, default=0.0)
+
+    p_ir = sub.add_parser("insert-rows", help="Insert blank rows at a 1-based row index.")
+    p_ir.add_argument("--row", type=int, required=True)
+    p_ir.add_argument("--count", type=int, default=1)
+
+    p_dr = sub.add_parser("delete-rows", help="Delete rows starting at a 1-based row index.")
+    p_dr.add_argument("--row", type=int, required=True)
+    p_dr.add_argument("--count", type=int, default=1)
+
+    p_ic = sub.add_parser("insert-columns", help="Insert blank columns at a column letter or 1-based index.")
+    p_ic.add_argument("--col", required=True)
+    p_ic.add_argument("--count", type=int, default=1)
+
+    p_dc = sub.add_parser("delete-columns", help="Delete columns starting at a column letter or 1-based index.")
+    p_dc.add_argument("--col", required=True)
+    p_dc.add_argument("--count", type=int, default=1)
+
+    p_cmt = sub.add_parser("add-comment", help="Add or replace a cell note/comment.")
+    p_cmt.add_argument("--cell", required=True)
+    p_cmt.add_argument("--text", required=True)
+
+    p_lnk = sub.add_parser("add-hyperlink", help="Add a hyperlink to a cell.")
+    p_lnk.add_argument("--cell", required=True)
+    p_lnk.add_argument("--url", required=True)
+    p_lnk.add_argument("--display-text")
+
     p_save = sub.add_parser("save", help="Save or SaveAs the workbook.")
     p_save.add_argument("--as", dest="save_as", help="Target path for SaveAs.")
 
@@ -549,6 +737,13 @@ def main() -> int:
         "formula": cmd_formula,
         "format": cmd_format,
         "add-sheet": cmd_add_sheet,
+        "insert-image": cmd_insert_image,
+        "insert-rows": cmd_insert_rows,
+        "delete-rows": cmd_delete_rows,
+        "insert-columns": cmd_insert_columns,
+        "delete-columns": cmd_delete_columns,
+        "add-comment": cmd_add_comment,
+        "add-hyperlink": cmd_add_hyperlink,
         "save": cmd_save,
     }
     mutating = args.command in MUTATING_COMMANDS
